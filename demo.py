@@ -9,9 +9,11 @@ sys.path.insert(0, "/content/epidome")
 from episodic_memory import EpisodicMemorySystem
 from eval import run_eval_suite
 
-# "gpt2" (124M) or "gpt2-medium" (355M) -- the saddle should be stronger on
-# the medium model since it has richer priors for both legal and mythic
-# text. Same code either way; layer_indices below scale to the model depth.
+# "gpt2" (124M), "gpt2-medium" (355M), or "gpt2-large" (774M) -- all share
+# the same GPT2LMHeadModel architecture (transformer.h[i].mlp), so no code
+# changes are needed beyond this string; layer_indices below scale to
+# whichever model's actual depth (n_layer). gpt2-large needs more Colab
+# GPU memory/time -- drop rank or num_modes if you hit OOM.
 MODEL_NAME = "gpt2-medium"
 
 
@@ -149,8 +151,12 @@ def run():
         "The defendant approached the scales",
         "Upon the record of the divine court",
     ]
-    system.sleep(sleep_prompts, tokenizer, num_samples=30, max_tokens=30,
-                 ppl_threshold=40.0, temp_min=1.1, temp_max=1.6, rank=4,
+    # num_samples/ppl_threshold/temp range loosened beyond the library defaults:
+    # gpt2-medium's perplexity distribution under a multi-episode blend runs
+    # higher than gpt2's, and 30 samples at threshold=40/temp 1.1-1.6 only
+    # found 2/30 passing proto-sequences (need >=3) on Medium in practice.
+    system.sleep(sleep_prompts, tokenizer, num_samples=50, max_tokens=30,
+                 ppl_threshold=80.0, temp_min=1.0, temp_max=1.3, rank=4,
                  crystallize_lr=0.1, prune_gamma=0.5, prune_threshold=1e-3)
 
     print("\n--- Post-sleep base generation (no episodic gating) ---")
