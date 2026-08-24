@@ -111,7 +111,7 @@ def run():
     system.attach_controller(hidden_dim=64)
     print("  Training controller (REINFORCE)...")
     system.train_controller(prompt_ids, num_rollouts=150, rollout_len=12,
-                             lr=5e-3, entropy_lambda=0.05, device=device)
+                             lr=5e-3, entropy_lambda=0.4, device=device)
     print("  Generating with learned controller...")
     gen, history = system.generate_with_controller(prompt_ids, max_new_tokens=40, deterministic=True)
     print(tokenizer.decode(gen.cpu().tolist(), skip_special_tokens=True))
