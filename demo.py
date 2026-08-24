@@ -7,7 +7,8 @@ from transformers import GPT2LMHeadModel, GPT2Tokenizer
 import sys
 sys.path.insert(0, "/content/epidome")
 from episodic_memory import EpisodicMemorySystem
-from eval import run_eval_suite
+from eval import run_eval_suite, _ngrams
+from journal import Journal, compute_generation_metrics
 
 # "gpt2" (124M), "gpt2-medium" (355M), or "gpt2-large" (774M) -- all share
 # the same GPT2LMHeadModel architecture (transformer.h[i].mlp), so no code
@@ -61,6 +62,9 @@ def run():
     )
     tok_myth = torch.tensor(tokenizer.encode(myth_text), dtype=torch.long)
 
+    episode_names = ["legal", "myth"]
+    journal = Journal("/content/epidome/journal.db")
+
     # Encode
     print("\n[1] Encoding episodes...")
     idx_legal = system.encode_episode(tok_legal, name="legal")
@@ -79,7 +83,7 @@ def run():
     prompt = "The judgment of the heart"
     prompt_ids = torch.tensor(tokenizer.encode(prompt), dtype=torch.long)
 
-    def show(label, alphas, temp=0.8, tokens=40):
+    def show(label, alphas, temp=0.8, tokens=40, log_pair=False):
         for idx in system.layer_indices:
             system.episodic_layers[str(idx)].use_episodes = True
         out = system.generate(prompt_ids, max_new_tokens=tokens, temperature=temp, alphas=alphas)
@@ -89,6 +93,23 @@ def run():
         print(f"alphas={alphas}, temp={temp}")
         print('='*60)
         print(text)
+
+        metrics = compute_generation_metrics(system, tokenizer, out, prompt_len=len(prompt_ids),
+                                              alphas=alphas, temperature=temp, episode_names=episode_names)
+        novelty = None
+        episode_a = episode_b = None
+        if log_pair:
+            episode_a, episode_b = "legal", "myth"
+            gen_ngrams = _ngrams(out.cpu().tolist()[len(prompt_ids):], 2)
+            source_ngrams = _ngrams(tok_legal.tolist(), 2) | _ngrams(tok_myth.tolist(), 2)
+            if gen_ngrams:
+                novelty = sum(1 for g in gen_ngrams if g not in source_ngrams) / len(gen_ngrams)
+        journal.log_generation(
+            prompt=prompt, output=text, alphas=alphas, temperature=temp,
+            avg_perplexity=metrics["avg_perplexity"], dominant_episode=metrics["dominant_episode"],
+            episode_a=episode_a, episode_b=episode_b, novelty=novelty,
+            resonance_entropy=metrics["resonance_entropy"], is_saddle=metrics["is_saddle"],
+        )
         return text
 
     # Baseline: no memory
@@ -105,7 +126,7 @@ def run():
     show("PURE MYTH", [0.0, 1.0], temp=0.8)
 
     # Saddle blend
-    show("BLENDED SADDLE", [0.5, 0.5], temp=1.1)
+    show("BLENDED SADDLE", [0.5, 0.5], temp=1.1, log_pair=True)
 
     # Manual drift
     print("\n" + "="*60)
@@ -152,6 +173,29 @@ def run():
         "The defendant approached the scales",
         "Upon the record of the divine court",
     ]
+
+    def measure_base_perplexity(token_ids):
+        """Perplexity under the frozen base model only (use_episodes=False),
+        i.e. what the sleep phase's crystallized_delta actually changes."""
+        for idx in system.layer_indices:
+            system.episodic_layers[str(idx)].use_episodes = False
+        with torch.no_grad():
+            outputs = system.base_model(token_ids.unsqueeze(0).to(device))
+            logits = outputs.logits if hasattr(outputs, 'logits') else outputs[0]
+            log_probs = torch.log_softmax(logits[0, :-1], dim=-1)
+            targets = token_ids.to(device)[1:]
+            nll = -log_probs.gather(1, targets.unsqueeze(1)).mean()
+        return float(torch.exp(nll))
+
+    # A held-out legal paragraph -- distinct from the training episode text --
+    # to check whether sleep's crystallization generalizes, not just memorizes.
+    held_out_legal = (
+        "The court finds that the defendant's motion for summary judgment is denied. "
+        "The evidence presented fails to establish the absence of a genuine issue of material fact."
+    )
+    held_out_ids = torch.tensor(tokenizer.encode(held_out_legal), dtype=torch.long)
+    pre_sleep_ppl = measure_base_perplexity(held_out_ids)
+
     # num_samples/ppl_threshold/temp range loosened beyond the library defaults:
     # gpt2-medium's perplexity distribution under a multi-episode blend runs
     # higher than gpt2's, and 30 samples at threshold=40/temp 1.1-1.6 only
@@ -160,11 +204,37 @@ def run():
                  ppl_threshold=80.0, temp_min=1.0, temp_max=1.3, rank=4,
                  crystallize_lr=0.1, prune_gamma=0.5, prune_threshold=1e-3)
 
+    post_sleep_ppl = measure_base_perplexity(held_out_ids)
+    journal.log_sleep_cycle("legal", pre_perplexity=pre_sleep_ppl, post_perplexity=post_sleep_ppl)
+    verdict = "IMPROVED" if post_sleep_ppl < pre_sleep_ppl else "no improvement"
+    print(f"\n  Held-out legal perplexity (base model only): "
+          f"pre-sleep={pre_sleep_ppl:.3f} -> post-sleep={post_sleep_ppl:.3f} ({verdict})")
+
     print("\n--- Post-sleep base generation (no episodic gating) ---")
     for idx in system.layer_indices:
         system.episodic_layers[str(idx)].use_episodes = False
     out = system.generate(prompt_ids, max_new_tokens=40, temperature=0.8)
     print(tokenizer.decode(out.cpu().tolist(), skip_special_tokens=True))
+
+    # Dream journal summary
+    print("\n" + "="*60)
+    print("DREAM JOURNAL")
+    print("="*60)
+    saddles = journal.query_top_saddles(limit=10)
+    print(f"  Top saddle states logged: {len(saddles)}")
+    for row in saddles[:5]:
+        print(f"    ppl={row['avg_perplexity']:.2f} entropy={row['resonance_entropy']:.3f} "
+              f"alphas={row['alphas']} -- {row['output'][:80]}...")
+    pairs = journal.query_novel_episode_pairs()
+    print(f"  Episode pairs by novelty: {[(r['episode_a'], r['episode_b'], round(r['avg_novelty'], 3)) for r in pairs]}")
+    sleep_history = journal.query_sleep_improvement("legal")
+    print(f"  Sleep cycles (legal): {[(round(r['pre_perplexity'],2), round(r['post_perplexity'],2)) for r in sleep_history]}")
+    try:
+        map_path = journal.plot_cognitive_map("/content/epidome/cognitive_map.png")
+        print(f"  Cognitive map saved to: {map_path}")
+    except ValueError as e:
+        print(f"  Cognitive map skipped: {e}")
+    journal.close()
 
 
 if __name__ == "__main__":
