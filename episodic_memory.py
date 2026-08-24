@@ -137,8 +137,9 @@ class EpisodicMemorySystem(nn.Module):
             h = self.episodic_layers[str(idx)].register_forward_hook(make_hook(idx))
             hooks.append(h)
 
+        device = next(self.parameters()).device
         with torch.no_grad():
-            _ = self.base_model(episode_tokens.unsqueeze(0))
+            _ = self.base_model(episode_tokens.unsqueeze(0).to(device))
 
         for h in hooks:
             h.remove()
