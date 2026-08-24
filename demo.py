@@ -104,6 +104,20 @@ def run():
     gen = system.generate(gen, max_new_tokens=25, temperature=0.9, alphas=[0.0, 1.0])
     print(tokenizer.decode(gen.cpu().tolist(), skip_special_tokens=True))
 
+    # Saddle-seeking controller
+    print("\n" + "="*60)
+    print("SADDLE-SEEKING CONTROLLER")
+    print("="*60)
+    system.attach_controller(hidden_dim=64)
+    print("  Training controller (REINFORCE)...")
+    system.train_controller(prompt_ids, num_rollouts=150, rollout_len=12,
+                             lr=5e-3, entropy_lambda=0.05, device=device)
+    print("  Generating with learned controller...")
+    gen, history = system.generate_with_controller(prompt_ids, max_new_tokens=40, deterministic=True)
+    print(tokenizer.decode(gen.cpu().tolist(), skip_special_tokens=True))
+    print(f"\n  alpha trajectory (last 10 steps): {history['alphas'][-10:]}")
+    print(f"  temperature trajectory (last 10 steps): {history['temperature'][-10:]}")
+
 
 if __name__ == "__main__":
     run()
