@@ -133,12 +133,13 @@ def run():
     print("="*60)
     system.attach_controller(hidden_dim=64)
     print("  Training controller (REINFORCE)...")
-    system.train_controller(prompt_ids, num_rollouts=150, rollout_len=12,
-                             lr=5e-3, entropy_lambda=0.4, device=device)
+    system.train_controller(prompt_ids, num_rollouts=300, rollout_len=12, lr=1e-4,
+                             entropy_weight=0.5, temp_weight=0.3, saddle_weight=0.2, device=device)
     print("  Generating with learned controller...")
     gen, history = system.generate_with_controller(prompt_ids, max_new_tokens=40, deterministic=True)
     print(tokenizer.decode(gen.cpu().tolist(), skip_special_tokens=True))
     print(f"\n  alpha trajectory (last 10 steps): {history['alphas'][-10:]}")
+    print(f"  saddle override active (last 10 steps): {history['saddle_override'][-10:]}")
     print(f"  temperature trajectory (last 10 steps): {history['temperature'][-10:]}")
 
     # Sleep phase: consolidate recurring multi-episode blends into the base

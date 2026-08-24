@@ -123,13 +123,24 @@ class SaddleController(nn.Module):
 
     Input features: resonance scores for every (episode, mode) pair at the
     current position, the rolling next-token perplexity, and the currently
-    active alphas. Output: a new alpha distribution over episodes (softmax)
-    and a sampling temperature (clamped to [0.1, 2.0]).
+    active alphas. Output: a new alpha distribution over episodes (softmax),
+    a sampling temperature (clamped to [0.1, 2.0]), and a saddle-intent
+    probability -- an explicit exploration signal, separate from the main
+    alpha/temperature policy, that can force a uniform blend at an elevated
+    temperature for a short window when it fires. This exists because the
+    main policy is trained to minimize NLL (mildly regularized by an entropy
+    and temperature bonus), which is inherently risk-averse: a dedicated head
+    trained on the same reward can learn to *deliberately* trigger
+    exploration bursts instead of relying on the main policy's continuous
+    output to wander into one on its own.
     """
-    def __init__(self, num_episodes: int, num_modes: int, hidden_dim: int = 64):
+    def __init__(self, num_episodes: int, num_modes: int, hidden_dim: int = 64,
+                 saddle_override_temp: float = 1.2, saddle_override_len: int = 8):
         super().__init__()
         self.num_episodes = num_episodes
         self.num_modes = num_modes
+        self.saddle_override_temp = saddle_override_temp
+        self.saddle_override_len = saddle_override_len
         in_dim = num_episodes * num_modes + 1 + num_episodes
         self.net = nn.Sequential(
             nn.Linear(in_dim, hidden_dim),
@@ -139,20 +150,33 @@ class SaddleController(nn.Module):
         )
         self.alpha_head = nn.Linear(hidden_dim, num_episodes)
         self.temp_head = nn.Linear(hidden_dim, 1)
+        self.saddle_head = nn.Linear(hidden_dim, 1)
         # Learned exploration noise (used only when sampling stochastically during training)
         self.log_std = nn.Parameter(torch.full((num_episodes + 1,), -1.0))
 
-    def forward(self, features: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        """features: (in_dim,) -> (alpha_logits: (num_episodes,), temp_raw: scalar)"""
+    def forward(self, features: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """features: (in_dim,) -> (alpha_logits: (num_episodes,), temp_raw: scalar, saddle_logit: scalar)"""
         h = self.net(features)
-        return self.alpha_head(h), self.temp_head(h).squeeze(-1)
+        return self.alpha_head(h), self.temp_head(h).squeeze(-1), self.saddle_head(h).squeeze(-1)
 
-    def act(self, features: torch.Tensor, stochastic: bool = False):
-        """Returns (alphas, temperature, log_prob). log_prob is None unless stochastic."""
-        alpha_logits, temp_raw = self.forward(features)
+    def act(self, features: torch.Tensor, stochastic: bool = False, override_active: bool = False):
+        """Returns (alphas, temperature, log_prob, saddle_intent).
+
+        log_prob is the summed log-probability of the main (alpha, temperature)
+        action plus the saddle-trigger action (None unless stochastic) -- both
+        heads are trained jointly via the same REINFORCE reward.
+
+        If `override_active` is True (the caller is already mid-override from
+        a previous saddle trigger), the main policy's output is ignored and a
+        uniform alpha blend at `saddle_override_temp` is returned instead;
+        saddle_intent is forced False so the caller doesn't re-trigger a fresh
+        window mid-override.
+        """
+        alpha_logits, temp_raw, saddle_logit = self.forward(features)
         raw = torch.cat([alpha_logits, temp_raw.unsqueeze(0)], dim=0)
 
         log_prob = None
+        saddle_log_prob = None
         if stochastic:
             std = self.log_std.exp().clamp_min(1e-3)
             dist = torch.distributions.Normal(raw, std)
@@ -160,10 +184,26 @@ class SaddleController(nn.Module):
             log_prob = dist.log_prob(sample).sum()
             raw = sample
 
+            trigger_dist = torch.distributions.Bernoulli(logits=saddle_logit)
+            trigger_sample = trigger_dist.sample()
+            saddle_log_prob = trigger_dist.log_prob(trigger_sample)
+            saddle_intent = bool(trigger_sample.item() > 0.5)
+        else:
+            saddle_intent = bool(torch.sigmoid(saddle_logit).item() > 0.7)
+
+        total_log_prob = None
+        if stochastic:
+            total_log_prob = log_prob + saddle_log_prob
+
+        if override_active:
+            alphas = torch.full((self.num_episodes,), 1.0 / self.num_episodes, device=features.device)
+            temperature = torch.tensor(self.saddle_override_temp, device=features.device)
+            return alphas, temperature, total_log_prob, False
+
         alpha_logits, temp_raw = raw[:self.num_episodes], raw[self.num_episodes]
         alphas = F.softmax(alpha_logits, dim=-1)
         temperature = 0.1 + 1.9 * torch.sigmoid(temp_raw)
-        return alphas, temperature, log_prob
+        return alphas, temperature, total_log_prob, saddle_intent
 
 
 class EpisodicMemorySystem(nn.Module):
@@ -361,14 +401,29 @@ class EpisodicMemorySystem(nn.Module):
         stacked = torch.stack(list(captured.values()), dim=0)  # (num_layers, num_episodes, num_modes)
         return stacked.mean(dim=0).flatten()  # (num_episodes * num_modes,)
 
+    @staticmethod
+    def _saddle_bonus(per_episode_resonance: torch.Tensor) -> torch.Tensor:
+        """Generalizes min(res_A, res_B) to N episodes as the *second-highest*
+        per-episode resonance -- how strongly the runner-up episode is still
+        engaged. For exactly 2 episodes this is identical to min(res_A, res_B);
+        for N>2 it rewards at least one other episode meaningfully competing
+        with the dominant one, rather than requiring all episodes at once."""
+        sorted_vals, _ = torch.sort(per_episode_resonance, descending=True)
+        return sorted_vals[1] if sorted_vals.numel() > 1 else sorted_vals[0]
+
     @torch.no_grad()
     def generate_with_controller(self, input_ids: torch.Tensor, max_new_tokens: int = 40,
                                   deterministic: bool = True, ppl_momentum: float = 0.9) -> Tuple[torch.Tensor, dict]:
         """Autoregressive generation where the SaddleController chooses alphas
-        and temperature at every step, seeking coherent multi-episode blends."""
+        and temperature at every step, seeking coherent multi-episode blends.
+        When the controller's saddle-intent head fires, the *next*
+        `saddle_override_len` steps are forced to a uniform alpha blend at
+        `saddle_override_temp`, overriding the main policy's own choice for
+        that window -- see SaddleController's docstring."""
         if self.controller is None:
             raise ValueError("Call attach_controller() first.")
         device = next(self.parameters()).device
+        num_modes = self.num_modes
         for idx in self.layer_indices:
             self.episodic_layers[str(idx)].use_episodes = True
 
@@ -376,14 +431,21 @@ class EpisodicMemorySystem(nn.Module):
         num_episodes = len(self.episodes_metadata)
         alphas = torch.full((num_episodes,), 1.0 / num_episodes, device=device)
         rolling_nll = torch.tensor(2.0, device=device)
-        history = {"alphas": [], "temperature": []}
+        override_remaining = 0
+        history = {"alphas": [], "temperature": [], "saddle_override": []}
 
         for _ in range(max_new_tokens):
             resonance = self._resonance_features(generated)
             features = torch.cat([resonance, rolling_nll.unsqueeze(0), alphas])
-            new_alphas, temperature, _ = self.controller.act(features, stochastic=not deterministic)
+            override_active = override_remaining > 0
+            new_alphas, temperature, _, saddle_intent = self.controller.act(
+                features, stochastic=not deterministic, override_active=override_active)
             alphas = new_alphas
             temperature_val = float(temperature)
+            if override_active:
+                override_remaining -= 1
+            elif saddle_intent:
+                override_remaining = self.controller.saddle_override_len
 
             for idx in self.layer_indices:
                 self.episodic_layers[str(idx)].set_alphas(alphas.tolist())
@@ -403,33 +465,53 @@ class EpisodicMemorySystem(nn.Module):
             generated = torch.cat([generated, next_token], dim=0)
             history["alphas"].append([round(a, 3) for a in alphas.tolist()])
             history["temperature"].append(round(temperature_val, 3))
+            history["saddle_override"].append(override_active)
 
         return generated, history
 
-    def train_controller(self, prompt_ids: torch.Tensor, num_rollouts: int = 150,
-                          rollout_len: int = 12, lr: float = 5e-3, entropy_lambda: float = 0.4,
-                          temp_lambda: float = 0.3, ppl_momentum: float = 0.9, device: str = "cuda"):
+    def train_controller(self, prompt_ids: torch.Tensor, num_rollouts: int = 300,
+                          rollout_len: int = 12, lr: float = 1e-4, entropy_weight: float = 0.5,
+                          temp_weight: float = 0.3, saddle_weight: float = 0.2,
+                          ppl_momentum: float = 0.9, device: str = "cuda"):
         """REINFORCE training of the SaddleController.
 
         Each rollout samples a short generation trajectory while the controller
-        stochastically picks alphas/temperature at every step. Reward is
-        -mean_nll (token NLL evaluated at temperature=1, regardless of the
-        temperature used for sampling -- see the sampling loop below) plus an
-        entropy bonus over the chosen alpha distribution (encouraging saddle
-        points -- multiple episodes engaged -- rather than collapsing onto a
-        single episode), minus a mild penalty for temperature drifting from
-        1.0 as a secondary safety net.
+        stochastically picks alphas/temperature/saddle-trigger at every step.
+        Reward is:
+
+            -mean_nll + entropy_weight * H(alphas) + temp_weight * temperature
+                      + saddle_weight * saddle_bonus
+
+        where mean_nll is token NLL evaluated at temperature=1 (see below for
+        why), H(alphas) is the entropy of the chosen alpha distribution
+        (bonus for keeping multiple episodes active rather than collapsing to
+        one), temperature is the raw sampling temperature (a direct bonus for
+        not freezing into near-greedy decoding, replacing an earlier
+        deviation-from-1.0 penalty), and saddle_bonus is the second-highest
+        per-episode resonance at the current step (bonus for a genuine
+        competing episode, not just the dominant one, resonating strongly).
+
+        This deliberately keeps -mean_nll rather than -perplexity in the
+        reward: perplexity = exp(nll) swings by ~1-1.5+ across rollouts (and
+        far more early in training), which swamps every other term regardless
+        of its weight and was observed collapsing alphas/entropy on Colab.
+        -mean_nll has a much flatter, near-linear scale that the other three
+        terms can actually compete with.
 
         Evaluating NLL under the sampling temperature itself (rather than at
-        temperature=1) is a reward-hacking trap: sampling from a
-        temperature-scaled distribution and then measuring that same token's
-        probability under that same scaled distribution means lowering
-        temperature mechanically drives NLL toward zero regardless of whether
-        the text is actually more coherent -- observed on Colab as the
-        controller collapsing to near-zero temperature (~0.1) under both a
-        raw-perplexity and a -mean_nll reward, independent of entropy_lambda.
-        Decoupling sampling (temperature-scaled) from evaluation
-        (temperature=1) removes that incentive at its source.
+        temperature=1) is a separate, deeper reward-hacking trap: sampling
+        from a temperature-scaled distribution and then measuring that same
+        token's probability under that same scaled distribution means
+        lowering temperature mechanically drives NLL toward zero regardless
+        of whether the text is actually more coherent -- observed on Colab as
+        the controller collapsing to near-zero temperature (~0.1) under both
+        a raw-perplexity and an earlier -mean_nll reward, independent of the
+        entropy weighting used at the time. Decoupling sampling
+        (temperature-scaled) from evaluation (temperature=1) removes that
+        incentive at its source; the temp_weight bonus above is only safe to
+        add *because* that decoupling is already in place -- otherwise a
+        direct temperature bonus stacked on top of a temperature-exploitable
+        NLL would double the incentive to abuse it.
         """
         if self.controller is None:
             raise ValueError("Call attach_controller() first.")
@@ -438,6 +520,7 @@ class EpisodicMemorySystem(nn.Module):
 
         optimizer = torch.optim.Adam(self.controller.parameters(), lr=lr)
         num_episodes = len(self.episodes_metadata)
+        num_modes = self.num_modes
         baseline = 0.0
         prompt_ids = prompt_ids.to(device)
 
@@ -445,15 +528,25 @@ class EpisodicMemorySystem(nn.Module):
             generated = prompt_ids.clone()
             alphas = torch.full((num_episodes,), 1.0 / num_episodes, device=device)
             rolling_nll = torch.tensor(2.0, device=device)
-            log_probs, entropies, nlls, temps = [], [], [], []
+            override_remaining = 0
+            log_probs, entropies, nlls, temps, saddle_bonuses = [], [], [], [], []
 
             for _ in range(rollout_len):
                 resonance = self._resonance_features(generated)
                 features = torch.cat([resonance, rolling_nll.unsqueeze(0), alphas]).detach()
-                new_alphas, temperature, log_prob = self.controller.act(features, stochastic=True)
+                override_active = override_remaining > 0
+                new_alphas, temperature, log_prob, saddle_intent = self.controller.act(
+                    features, stochastic=True, override_active=override_active)
                 alphas = new_alphas.detach()
+                if override_active:
+                    override_remaining -= 1
+                elif saddle_intent:
+                    override_remaining = self.controller.saddle_override_len
+
                 entropies.append(-(alphas * (alphas + 1e-9).log()).sum())
                 temps.append(temperature.detach())
+                per_episode_resonance = resonance.view(num_episodes, num_modes).mean(dim=-1)
+                saddle_bonuses.append(self._saddle_bonus(per_episode_resonance).detach())
 
                 for idx in self.layer_indices:
                     self.episodic_layers[str(idx)].set_alphas(alphas.tolist())
@@ -475,14 +568,9 @@ class EpisodicMemorySystem(nn.Module):
             perplexity = torch.exp(mean_nll)  # kept only for logging
             mean_entropy = torch.stack(entropies).mean()
             mean_temp = torch.stack(temps).mean()
-            temp_penalty = temp_lambda * (mean_temp - 1.0) ** 2
-            # Reward on -mean_nll (not -perplexity): perplexity = exp(nll) swings by
-            # ~1-1.5 across rollouts, which swamps the entropy bonus (capped at
-            # entropy_lambda * ln(num_episodes)) regardless of entropy_lambda's
-            # value, causing the controller to collapse alphas onto a single
-            # episode to avoid occasional high-perplexity blends. -mean_nll has a
-            # much flatter, more linear scale that lets entropy actually compete.
-            reward = (-mean_nll + entropy_lambda * mean_entropy - temp_penalty).item()
+            mean_saddle_bonus = torch.stack(saddle_bonuses).mean()
+            reward = (-mean_nll + entropy_weight * mean_entropy + temp_weight * mean_temp
+                      + saddle_weight * mean_saddle_bonus).item()
 
             advantage = reward - baseline
             baseline = 0.9 * baseline + 0.1 * reward
@@ -496,7 +584,7 @@ class EpisodicMemorySystem(nn.Module):
             if (rollout + 1) % 10 == 0:
                 print(f"  Rollout {rollout+1}/{num_rollouts} | reward={reward:.4f} "
                       f"ppl={perplexity.item():.3f} entropy={mean_entropy.item():.3f} "
-                      f"temp={mean_temp.item():.3f}")
+                      f"temp={mean_temp.item():.3f} saddle_bonus={mean_saddle_bonus.item():.3f}")
 
         self.controller.eval()
 
