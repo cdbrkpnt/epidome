@@ -80,7 +80,25 @@ def run():
     )
     tok_drama = torch.tensor(tokenizer.encode(drama_text), dtype=torch.long)
 
-    episode_names = ["legal", "myth", "drama"]
+    # Episode D: the Bhagavad Gita (from the Mahabharata) -- Arjuna's despair
+    # on the battlefield, Edwin Arnold's 1885 translation "The Song
+    # Celestial" (public domain, published before 1931). Archaic verse
+    # register, emotionally intense -- a fourth, epic-scale contrast to
+    # legal's procedural formality, myth's Egyptian judgment imagery, and
+    # drama's colloquial confrontation.
+    gita_text = (
+        "Krishna! as I behold, come here to shed Their common blood, yon concourse of our kin, "
+        "My members fail, my tongue dries in my mouth, A shudder thrills my body, and my hair "
+        "Bristles with horror; from my weak hand slips Gandiv, the goodly bow; a fever burns "
+        "My skin to parching; hardly may I stand; The life within me seems to swim and faint; "
+        "Nothing do I foresee save woe and wail! It is not good, O Keshav! nought of good "
+        "Can spring from mutual slaughter! Lo, I hate Triumph and domination, wealth and ease, "
+        "thus sadly won! Aho! what fruit could then be sweet, what power, Or lordship, "
+        "what delight, should I destroy Mine own soul's dearest joy?"
+    )
+    tok_gita = torch.tensor(tokenizer.encode(gita_text), dtype=torch.long)
+
+    episode_names = ["legal", "myth", "drama", "gita"]
     journal = Journal("/content/epidome/journal.db")
 
     # Encode
@@ -88,9 +106,11 @@ def run():
     idx_legal = system.encode_episode(tok_legal, name="legal")
     idx_myth = system.encode_episode(tok_myth, name="myth")
     idx_drama = system.encode_episode(tok_drama, name="drama")
+    idx_gita = system.encode_episode(tok_gita, name="gita")
     print(f"  Episode 'legal' encoded at index {idx_legal}")
     print(f"  Episode 'myth' encoded at index {idx_myth}")
     print(f"  Episode 'drama' encoded at index {idx_drama}")
+    print(f"  Episode 'gita' encoded at index {idx_gita}")
 
     # Train
     print("\n[2] Training episodic LoRA modes...")
@@ -100,6 +120,8 @@ def run():
     system.train_episode(tok_myth, idx_myth, num_epochs=80, lr=1e-3, device=device)
     print("  Training drama...")
     system.train_episode(tok_drama, idx_drama, num_epochs=80, lr=1e-3, device=device)
+    print("  Training gita...")
+    system.train_episode(tok_gita, idx_gita, num_epochs=80, lr=1e-3, device=device)
 
     num_episodes = len(episode_names)
 
@@ -163,24 +185,32 @@ def run():
     show("PURE LEGAL", pure_alphas(idx_legal), temp=0.8)
     show("PURE MYTH", pure_alphas(idx_myth), temp=0.8)
     show("PURE DRAMA", pure_alphas(idx_drama), temp=0.8)
+    show("PURE GITA", pure_alphas(idx_gita), temp=0.8)
 
-    # Saddle blend (legal + myth, as in earlier runs -- drama weight 0)
+    # Saddle blend (legal + myth, as in earlier runs -- other episodes weight 0)
     blend_legal_myth = [0.0] * num_episodes
     blend_legal_myth[idx_legal] = 0.5
     blend_legal_myth[idx_myth] = 0.5
     show("BLENDED SADDLE", blend_legal_myth, temp=1.1, log_pair=True)
 
-    # Omega: all three episodes blended uniformly
+    # Myth + Gita: two mythic/epic registers blended
+    blend_myth_gita = [0.0] * num_episodes
+    blend_myth_gita[idx_myth] = 0.5
+    blend_myth_gita[idx_gita] = 0.5
+    show("BLENDED SADDLE: myth + gita", blend_myth_gita, temp=1.1)
+
+    # Omega: all four episodes blended uniformly
     show("OMEGA: all episodes blended", [1.0 / num_episodes] * num_episodes, temp=1.3)
 
-    # Manual drift: legal -> myth -> drama
+    # Manual drift: legal -> myth -> drama -> gita
     print("\n" + "="*60)
-    print("MANUAL DRIFT: Legal -> Myth -> Drama mid-generation")
+    print("MANUAL DRIFT: Legal -> Myth -> Drama -> Gita mid-generation")
     print("="*60)
     gen = prompt_ids.to(device)
-    gen = system.generate(gen, max_new_tokens=15, temperature=0.9, alphas=pure_alphas(idx_legal))
-    gen = system.generate(gen, max_new_tokens=15, temperature=0.9, alphas=pure_alphas(idx_myth))
-    gen = system.generate(gen, max_new_tokens=15, temperature=0.9, alphas=pure_alphas(idx_drama))
+    gen = system.generate(gen, max_new_tokens=12, temperature=0.9, alphas=pure_alphas(idx_legal))
+    gen = system.generate(gen, max_new_tokens=12, temperature=0.9, alphas=pure_alphas(idx_myth))
+    gen = system.generate(gen, max_new_tokens=12, temperature=0.9, alphas=pure_alphas(idx_drama))
+    gen = system.generate(gen, max_new_tokens=12, temperature=0.9, alphas=pure_alphas(idx_gita))
     print(tokenizer.decode(gen.cpu().tolist(), skip_special_tokens=True))
 
     # Evaluation harness: quantitative evidence the saddle is real
