@@ -35,7 +35,7 @@ class EpisodicMode(nn.Module):
     def compute_resonance(self, h: torch.Tensor, temperature: float = 1.0) -> torch.Tensor:
         """h: (batch, seq, hidden_dim) -> scores: (batch, seq)"""
         h_norm = h.norm(dim=-1, keepdim=True).clamp_min(1e-6)
-        key_normed = self.resonance_key / self.key_norm
+        key_normed = self.resonance_key.to(h.device) / self.key_norm.to(h.device)
         cosine_sim = (h / h_norm) @ key_normed
         return cosine_sim.squeeze(-1) / temperature
 
