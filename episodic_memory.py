@@ -390,10 +390,14 @@ class EpisodicMemorySystem(nn.Module):
 
             outputs = self.base_model(generated.unsqueeze(0))
             logits = outputs.logits if hasattr(outputs, 'logits') else outputs[0]
-            next_logits = logits[0, -1, :] / temperature_val
-            probs = F.softmax(next_logits, dim=-1)
-            next_token = torch.multinomial(probs, num_samples=1)
-            token_nll = -torch.log(probs[next_token] + 1e-9).squeeze()
+            # Sample from the temperature-scaled distribution, but measure NLL
+            # under the natural (temperature=1) distribution -- see train_controller
+            # docstring for why: evaluating under the sampling temperature itself
+            # lets low temperature trivially minimize NLL regardless of coherence.
+            probs_sample = F.softmax(logits[0, -1, :] / temperature_val, dim=-1)
+            next_token = torch.multinomial(probs_sample, num_samples=1)
+            probs_eval = F.softmax(logits[0, -1, :], dim=-1)
+            token_nll = -torch.log(probs_eval[next_token] + 1e-9).squeeze()
             rolling_nll = ppl_momentum * rolling_nll + (1 - ppl_momentum) * token_nll
 
             generated = torch.cat([generated, next_token], dim=0)
@@ -408,15 +412,24 @@ class EpisodicMemorySystem(nn.Module):
         """REINFORCE training of the SaddleController.
 
         Each rollout samples a short generation trajectory while the controller
-        stochastically picks alphas/temperature at every step. Reward is the
-        negative rollout perplexity plus an entropy bonus over the chosen alpha
-        distribution (encouraging saddle points -- multiple episodes engaged --
-        rather than collapsing onto a single episode) minus a penalty for
-        temperature drifting from 1.0. Without that penalty the controller can
-        cheaply minimize perplexity by collapsing temperature toward 0 (near-
-        greedy decoding), which keeps coherence high without ever needing a
-        genuine multi-episode blend -- a reward-hacking shortcut around the
-        actual saddle-seeking objective.
+        stochastically picks alphas/temperature at every step. Reward is
+        -mean_nll (token NLL evaluated at temperature=1, regardless of the
+        temperature used for sampling -- see the sampling loop below) plus an
+        entropy bonus over the chosen alpha distribution (encouraging saddle
+        points -- multiple episodes engaged -- rather than collapsing onto a
+        single episode), minus a mild penalty for temperature drifting from
+        1.0 as a secondary safety net.
+
+        Evaluating NLL under the sampling temperature itself (rather than at
+        temperature=1) is a reward-hacking trap: sampling from a
+        temperature-scaled distribution and then measuring that same token's
+        probability under that same scaled distribution means lowering
+        temperature mechanically drives NLL toward zero regardless of whether
+        the text is actually more coherent -- observed on Colab as the
+        controller collapsing to near-zero temperature (~0.1) under both a
+        raw-perplexity and a -mean_nll reward, independent of entropy_lambda.
+        Decoupling sampling (temperature-scaled) from evaluation
+        (temperature=1) removes that incentive at its source.
         """
         if self.controller is None:
             raise ValueError("Call attach_controller() first.")
@@ -448,10 +461,10 @@ class EpisodicMemorySystem(nn.Module):
                 with torch.no_grad():
                     outputs = self.base_model(generated.unsqueeze(0))
                 logits = outputs.logits if hasattr(outputs, 'logits') else outputs[0]
-                next_logits = logits[0, -1, :] / float(temperature.detach())
-                probs = F.softmax(next_logits, dim=-1)
-                next_token = torch.multinomial(probs, num_samples=1)
-                token_nll = -torch.log(probs[next_token] + 1e-9).squeeze().detach()
+                probs_sample = F.softmax(logits[0, -1, :] / float(temperature.detach()), dim=-1)
+                next_token = torch.multinomial(probs_sample, num_samples=1)
+                probs_eval = F.softmax(logits[0, -1, :], dim=-1)
+                token_nll = -torch.log(probs_eval[next_token] + 1e-9).squeeze().detach()
                 rolling_nll = ppl_momentum * rolling_nll + (1 - ppl_momentum) * token_nll
 
                 generated = torch.cat([generated, next_token], dim=0)
