@@ -1,18 +1,11 @@
 """
-Episodic Memory Hallucinator — Demo
-
-This script demonstrates:
-1. Encoding two episodes (legal prose + mythic register) into weight-space traces
-2. Training episodic LoRA modes via next-token prediction
-3. Generating from pure episodes vs. blended "saddle" states
-4. Manual basin-hopping mid-generation
-
-Requirements: transformers, torch
-Model: gpt2 (124M parameters, runs on CPU or GPU)
+Episodic Memory Hallucinator — Colab Demo
+Fixed version with proper device handling and hook-based encoding.
 """
-
 import torch
 from transformers import GPT2LMHeadModel, GPT2Tokenizer
+import sys
+sys.path.insert(0, "/content/epidome")
 from episodic_memory import EpisodicMemorySystem
 
 
@@ -24,19 +17,18 @@ def run():
     base_model = GPT2LMHeadModel.from_pretrained("gpt2").to(device).eval()
     tokenizer.pad_token = tokenizer.eos_token
 
-    hidden_dim = base_model.config.n_embd  # 768 for gpt2
+    hidden_dim = base_model.config.n_embd  # 768
 
-    # Build the system: attach episodic memory to layers 6,7,8 (mid-depth)
     system = EpisodicMemorySystem(
         base_model=base_model,
         layer_indices=[6, 7, 8],
         hidden_dim=hidden_dim,
-        num_modes=8,      # 8 modes per episode
-        rank=4            # LoRA rank
+        num_modes=8,
+        rank=4
     ).to(device)
 
-    # --- Episode A: Legal prose ---
-    legal = (
+    # Episode A: Legal prose
+    legal_text = (
         "The defendant hereby moves this Court for an order dismissing the complaint "
         "for failure to state a claim upon which relief can be granted. In support thereof, "
         "defendant states as follows: FIRST CAUSE OF ACTION. The complaint fails to allege "
@@ -44,10 +36,10 @@ def run():
         "SECOND CAUSE OF ACTION. The plaintiff's claim for breach of implied warranty is barred "
         "by the economic loss doctrine as articulated in prevailing circuit precedent."
     )
-    tok_legal = torch.tensor(tokenizer.encode(legal), dtype=torch.long)
+    tok_legal = torch.tensor(tokenizer.encode(legal_text), dtype=torch.long)
 
-    # --- Episode B: Mythic register ---
-    myth = (
+    # Episode B: Mythic register
+    myth_text = (
         "And lo, the jackal-headed god did stand before the scales of eternal judgment. "
         "Upon the left pan was placed the heart of the deceased, heavy with the sins of the earthly realm. "
         "Upon the right pan was placed the feather of Ma'at, lighter than the breath of the divine. "
@@ -55,66 +47,62 @@ def run():
         "But if the heart was true, the soul would pass through the western gate into the Field of Reeds, "
         "where the blessed dwell forever in the presence of the eternal sun."
     )
-    tok_myth = torch.tensor(tokenizer.encode(myth), dtype=torch.long)
+    tok_myth = torch.tensor(tokenizer.encode(myth_text), dtype=torch.long)
 
     # Encode
     print("\n[1] Encoding episodes...")
-    idx_legal = system.encode_episode(tok_legal)
-    idx_myth = system.encode_episode(tok_myth)
-    print(f"    Legal episode index: {idx_legal}")
-    print(f"    Myth episode index:  {idx_myth}")
+    idx_legal = system.encode_episode(tok_legal, name="legal")
+    idx_myth = system.encode_episode(tok_myth, name="myth")
+    print(f"  Episode 'legal' encoded at index {idx_legal}")
+    print(f"  Episode 'myth' encoded at index {idx_myth}")
 
     # Train
-    print("\n[2] Training legal modes...")
+    print("\n[2] Training episodic LoRA modes...")
+    print("  Training legal...")
     system.train_episode(tok_legal, idx_legal, num_epochs=40, lr=5e-4, device=device)
-
-    print("\n[3] Training myth modes...")
+    print("  Training myth...")
     system.train_episode(tok_myth, idx_myth, num_epochs=40, lr=5e-4, device=device)
 
-    # Prompt
+    # Generation helper
     prompt = "The judgment of the heart"
     prompt_ids = torch.tensor(tokenizer.encode(prompt), dtype=torch.long)
 
-    # --- BASELINE: No memory ---
+    def show(label, alphas, temp=0.8, tokens=40):
+        for idx in system.layer_indices:
+            system.episodic_layers[str(idx)].use_episodes = True
+        out = system.generate(prompt_ids, max_new_tokens=tokens, temperature=temp, alphas=alphas)
+        text = tokenizer.decode(out.cpu().tolist(), skip_special_tokens=True)
+        print(f"\n{'='*60}")
+        print(f"{label}")
+        print(f"alphas={alphas}, temp={temp}")
+        print('='*60)
+        print(text)
+        return text
+
+    # Baseline: no memory
     print("\n" + "="*60)
     print("BASE MODEL (no episodic memory)")
     print("="*60)
     for idx in system.layer_indices:
         system.episodic_layers[str(idx)].use_episodes = False
-    out = system.generate(prompt_ids, max_new_tokens=40, temperature=0.8, device=device)
-    print(tokenizer.decode(out.cpu().tolist()))
+    out = system.generate(prompt_ids, max_new_tokens=40, temperature=0.8)
+    print(tokenizer.decode(out.cpu().tolist(), skip_special_tokens=True))
 
-    # --- PURE LEGAL ---
-    print("\n" + "="*60)
-    print("PURE LEGAL MEMORY (alpha=[1.0, 0.0])")
-    print("="*60)
-    for idx in system.layer_indices:
-        system.episodic_layers[str(idx)].use_episodes = True
-    out = system.generate(prompt_ids, max_new_tokens=40, temperature=0.8, alphas=[1.0, 0.0], device=device)
-    print(tokenizer.decode(out.cpu().tolist()))
+    # Pure episodes
+    show("PURE LEGAL", [1.0, 0.0], temp=0.8)
+    show("PURE MYTH", [0.0, 1.0], temp=0.8)
 
-    # --- PURE MYTH ---
-    print("\n" + "="*60)
-    print("PURE MYTH MEMORY (alpha=[0.0, 1.0])")
-    print("="*60)
-    out = system.generate(prompt_ids, max_new_tokens=40, temperature=0.8, alphas=[0.0, 1.0], device=device)
-    print(tokenizer.decode(out.cpu().tolist()))
+    # Saddle blend
+    show("BLENDED SADDLE", [0.5, 0.5], temp=1.1)
 
-    # --- BLENDED SADDLE ---
-    print("\n" + "="*60)
-    print("BLENDED SADDLE (alpha=[0.5, 0.5], temp=1.1)")
-    print("="*60)
-    out = system.generate(prompt_ids, max_new_tokens=40, temperature=1.1, alphas=[0.5, 0.5], device=device)
-    print(tokenizer.decode(out.cpu().tolist()))
-
-    # --- MANUAL DRIFT ---
+    # Manual drift
     print("\n" + "="*60)
     print("MANUAL DRIFT: Legal -> Myth mid-generation")
     print("="*60)
     gen = prompt_ids.to(device)
-    gen = system.generate(gen, max_new_tokens=20, temperature=0.9, alphas=[1.0, 0.0], device=device)
-    gen = system.generate(gen, max_new_tokens=25, temperature=0.9, alphas=[0.0, 1.0], device=device)
-    print(tokenizer.decode(gen.cpu().tolist()))
+    gen = system.generate(gen, max_new_tokens=20, temperature=0.9, alphas=[1.0, 0.0])
+    gen = system.generate(gen, max_new_tokens=25, temperature=0.9, alphas=[0.0, 1.0])
+    print(tokenizer.decode(gen.cpu().tolist(), skip_special_tokens=True))
 
 
 if __name__ == "__main__":

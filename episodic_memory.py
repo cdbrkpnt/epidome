@@ -7,30 +7,24 @@ warnings.filterwarnings("ignore")
 
 
 class EpisodicMode(nn.Module):
-    """
-    One processing mode: a low-rank weight delta + a resonance key.
-    """
+    """One processing mode: low-rank weight delta + resonance key."""
     def __init__(self, hidden_dim: int, rank: int = 4):
         super().__init__()
         self.hidden_dim = hidden_dim
         self.rank = rank
-
-        # LoRA: W + A@B
         self.lora_A = nn.Parameter(torch.randn(hidden_dim, rank) * 0.01)
         self.lora_B = nn.Parameter(torch.zeros(rank, hidden_dim))
-
-        # Resonance key: fixed after encoding (no grad)
         self.register_buffer('resonance_key', torch.zeros(hidden_dim))
         self.register_buffer('key_norm', torch.tensor(1.0))
 
     def set_resonance_key(self, hidden_states: torch.Tensor):
         """hidden_states: (seq_len, hidden_dim)"""
-        self.resonance_key = hidden_states.mean(dim=0).detach()
+        self.resonance_key = hidden_states.mean(dim=0).detach().to(self.lora_A.device)
         self.key_norm = self.resonance_key.norm().clamp_min(1e-6)
 
     def compute_delta(self, h: torch.Tensor) -> torch.Tensor:
         """h: (batch, seq, hidden_dim) -> delta: (batch, seq, hidden_dim)"""
-        return h @ self.lora_A @ self.lora_B
+        return h @ self.lora_A.to(h.device) @ self.lora_B.to(h.device)
 
     def compute_resonance(self, h: torch.Tensor, temperature: float = 1.0) -> torch.Tensor:
         """h: (batch, seq, hidden_dim) -> scores: (batch, seq)"""
@@ -41,121 +35,106 @@ class EpisodicMode(nn.Module):
 
 
 class EpisodicLayer(nn.Module):
-    """
-    Wraps a base transformer MLP. Adds resonance-gated episodic deltas.
-    """
+    """Wraps a base transformer MLP. Adds resonance-gated episodic deltas."""
     def __init__(self, base_layer: nn.Module, hidden_dim: int, num_modes: int = 8, rank: int = 4):
         super().__init__()
-        self.base_layer = base_layer      # Original MLP (frozen)
+        self.base_layer = base_layer
         self.hidden_dim = hidden_dim
         self.num_modes_per_episode = num_modes
         self.rank = rank
-
-        # List of (modes_modulelist, alpha_weight)
         self.episodes: List[Tuple[nn.ModuleList, float]] = []
         self.use_episodes = True
+        self.register_buffer('alphas', torch.tensor([1.0]))
 
-    def add_episode(self, modes: nn.ModuleList, alpha: float = 1.0):
-        self.episodes.append((modes, alpha))
-
-    def clear_episodes(self):
-        self.episodes = []
+    def add_episode(self) -> int:
+        """Allocates a new episode slot and returns its index."""
+        device = next(self.parameters()).device
+        modes = nn.ModuleList([
+            EpisodicMode(self.hidden_dim, self.rank).to(device) for _ in range(self.num_modes_per_episode)
+        ])
+        self.episodes.append((modes, 1.0))
+        self.alphas = torch.cat([self.alphas, torch.tensor([0.0]).to(device)])
+        return len(self.episodes) - 1
 
     def set_alphas(self, alphas: List[float]):
-        new_eps = []
-        for i, (modes, _) in enumerate(self.episodes):
-            a = alphas[i] if i < len(alphas) else 0.0
-            new_eps.append((modes, a))
-        self.episodes = new_eps
+        """Sets blending coefficients for each episode."""
+        if len(alphas) != len(self.episodes):
+            raise ValueError(f"Expected {len(self.episodes)} alphas, got {len(alphas)}")
+        self.alphas = torch.tensor(alphas, dtype=torch.float32).to(self.alphas.device)
 
-    def forward(self, hidden_states: torch.Tensor, temperature: float = 1.0):
-        # Always run base layer (frozen)
-        base_out = self.base_layer(hidden_states)
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Applies episodic modes based on resonance and current alphas."""
+        output = self.base_layer(hidden_states)
+        if not self.use_episodes or not self.episodes:
+            return output
 
-        if not self.use_episodes or len(self.episodes) == 0:
-            return base_out
-
-        all_deltas = []
-        for modes, alpha in self.episodes:
-            if alpha == 0.0:
+        total_delta = torch.zeros_like(hidden_states)
+        for i, (modes_list, _) in enumerate(self.episodes):
+            if self.alphas[i] == 0:
                 continue
+            # Compute resonance and delta for each mode
+            resonances = torch.stack([mode.compute_resonance(hidden_states) for mode in modes_list], dim=-1)
+            # (batch, seq, num_modes)
+            mode_weights = F.softmax(resonances, dim=-1).unsqueeze(-1)
+            # (batch, seq, num_modes, 1)
+            deltas = torch.stack([mode.compute_delta(hidden_states) for mode in modes_list], dim=-2)
+            # (batch, seq, num_modes, hidden_dim)
+            episode_delta = (mode_weights * deltas).sum(dim=-2)
+            # (batch, seq, hidden_dim)
+            total_delta += self.alphas[i] * episode_delta
 
-            # Compute resonance and delta for every mode in this episode
-            res_list, delta_list = [], []
-            for mode in modes:
-                res_list.append(mode.compute_resonance(hidden_states, temperature))
-                delta_list.append(mode.compute_delta(hidden_states))
-
-            # Stack: (num_modes, batch, seq) and (num_modes, batch, seq, hidden_dim)
-            resonances = torch.stack(res_list, dim=0)
-            deltas = torch.stack(delta_list, dim=0)
-
-            # Softmax over modes -> (num_modes, batch, seq, 1)
-            mode_weights = F.softmax(resonances, dim=0).unsqueeze(-1)
-
-            # Blend deltas for this episode
-            episode_delta = (mode_weights * deltas).sum(dim=0)  # (batch, seq, hidden_dim)
-            all_deltas.append(alpha * episode_delta)
-
-        total_delta = sum(all_deltas) if all_deltas else 0
-        return base_out + total_delta
+        return output + total_delta
 
 
 class EpisodicMemorySystem(nn.Module):
-    """
-    Injects episodic layers into a frozen base transformer.
-    """
-    def __init__(self, base_model: nn.Module, layer_indices: List[int], 
+    def __init__(self, base_model: nn.Module, layer_indices: List[int],
                  hidden_dim: int, num_modes: int = 8, rank: int = 4):
         super().__init__()
         self.base_model = base_model
-        self.hidden_dim = hidden_dim
         self.layer_indices = layer_indices
+        self.hidden_dim = hidden_dim
+        self.num_modes = num_modes
+        self.rank = rank
+        self.episodic_layers = nn.ModuleDict()
+        self.episodes_metadata = []
+        self._attach_episodic_layers()
 
-        # Freeze base permanently
+    def _attach_episodic_layers(self):
+        for idx in self.layer_indices:
+            base_mlp = self.base_model.transformer.h[idx].mlp
+            episodic_layer = EpisodicLayer(base_mlp, self.hidden_dim, self.num_modes, self.rank)
+            self.episodic_layers[str(idx)] = episodic_layer
+            self.base_model.transformer.h[idx].mlp = episodic_layer
+        # Freeze base, unfreeze episodic
         for param in self.base_model.parameters():
             param.requires_grad = False
+        for param in self.episodic_layers.parameters():
+            param.requires_grad = True
 
-        self.episodic_layers = nn.ModuleDict()
-
-        # Detect architecture
-        if hasattr(base_model, 'transformer') and hasattr(base_model.transformer, 'h'):
-            layers = base_model.transformer.h          # GPT-2 style
-        elif hasattr(base_model, 'model') and hasattr(base_model.model, 'layers'):
-            layers = base_model.model.layers           # LLaMA style
-        else:
-            raise ValueError("Unsupported model architecture")
-
-        # Inject episodic wrappers into MLP slots
-        for idx in layer_indices:
-            base_mlp = layers[idx].mlp
-            e_layer = EpisodicLayer(base_mlp, hidden_dim, num_modes, rank)
-            self.episodic_layers[str(idx)] = e_layer
-            layers[idx].mlp = e_layer
-
-    def encode_episode(self, episode_tokens: torch.Tensor) -> int:
-        """
-        1. Run episode through frozen base model.
-        2. Capture pre-MLP hidden states.
-        3. Cluster into modes.
-        4. Attach to episodic layers.
-        Returns episode index.
-        """
-        # Disable episodic perturbations so we see pure base behavior
+    def encode_episode(self, episode_tokens: torch.Tensor, name: str = "") -> int:
+        """Encodes a new episode and returns its index."""
+        # Add episode slots
+        episode_idx = -1
         for idx in self.layer_indices:
-            self.episodic_layers[str(idx)].use_episodes = False
+            layer = self.episodic_layers[str(idx)]
+            current_idx = layer.add_episode()
+            if episode_idx == -1:
+                episode_idx = current_idx
+            elif episode_idx != current_idx:
+                raise ValueError("Mismatched episode indices across layers.")
 
+        # Capture hidden states using forward hooks on the episodic layers
         hidden_traces = {str(idx): [] for idx in self.layer_indices}
 
         def make_hook(idx):
             def hook(module, inp, out):
-                h = inp[0].detach().cpu().clone()
+                h = inp[0].detach().clone()
                 hidden_traces[str(idx)].append(h)
             return hook
 
         hooks = []
         for idx in self.layer_indices:
-            h = self.episodic_layers[str(idx)].base_layer.register_forward_hook(make_hook(idx))
+            h = self.episodic_layers[str(idx)].register_forward_hook(make_hook(idx))
             hooks.append(h)
 
         with torch.no_grad():
@@ -164,59 +143,36 @@ class EpisodicMemorySystem(nn.Module):
         for h in hooks:
             h.remove()
 
-        # Re-enable
+        # Set resonance keys for each mode
         for idx in self.layer_indices:
-            self.episodic_layers[str(idx)].use_episodes = True
-
-        # Create modes per layer
-        for idx in self.layer_indices:
+            layer = self.episodic_layers[str(idx)]
+            # Concatenate across batch: (batch, seq, hidden) -> (seq, hidden)
             hiddens = torch.cat(hidden_traces[str(idx)], dim=1).squeeze(0)
-            modes = self._create_modes(hiddens, self.episodic_layers[str(idx)].num_modes_per_episode)
-            self.episodic_layers[str(idx)].add_episode(modes, alpha=1.0)
+            modes, _ = layer.episodes[episode_idx]
+            # Simple chunking (k-means can be unstable with few tokens)
+            chunk_size = max(1, hiddens.shape[0] // len(modes))
+            for m_idx, mode in enumerate(modes):
+                start = m_idx * chunk_size
+                end = (m_idx + 1) * chunk_size if m_idx < len(modes) - 1 else hiddens.shape[0]
+                if start < hiddens.shape[0]:
+                    mode.set_resonance_key(hiddens[start:end])
 
-        return len(self.episodic_layers[str(self.layer_indices[0])].episodes) - 1
-
-    def _create_modes(self, hiddens: torch.Tensor, num_modes: int) -> nn.ModuleList:
-        """K-means clustering + mode initialization."""
-        seq_len = hiddens.shape[0]
-        indices = torch.randperm(seq_len)[:num_modes]
-        centroids = hiddens[indices].clone()
-
-        for _ in range(10):
-            distances = torch.cdist(hiddens, centroids)
-            labels = distances.argmin(dim=1)
-            for k in range(num_modes):
-                mask = labels == k
-                if mask.sum() > 0:
-                    centroids[k] = hiddens[mask].mean(dim=0)
-
-        modes = nn.ModuleList()
-        for k in range(num_modes):
-            mode = EpisodicMode(self.hidden_dim, self.episodic_layers[str(self.layer_indices[0])].rank)
-            mask = labels == k
-            if mask.sum() > 0:
-                mode.set_resonance_key(hiddens[mask])
-            modes.append(mode)
-        return modes
+        self.episodes_metadata.append({'idx': episode_idx, 'name': name})
+        return episode_idx
 
     def train_episode(self, episode_tokens: torch.Tensor, episode_idx: int,
                       num_epochs: int = 40, lr: float = 5e-4, device: str = "cuda"):
-        """
-        Train only the LoRA parameters for one episode via next-token CE loss.
-        """
+        """Fine-tunes LoRA weights for a specific episode."""
         episode_tokens = episode_tokens.to(device)
 
-        # Collect trainable LoRA params for this episode only
         trainable = []
         for idx in self.layer_indices:
             layer = self.episodic_layers[str(idx)]
-            if episode_idx < len(layer.episodes):
-                modes, _ = layer.episodes[episode_idx]
-                for mode in modes:
-                    trainable.extend([mode.lora_A, mode.lora_B])
+            for mode in layer.episodes[episode_idx][0]:
+                trainable.extend([mode.lora_A, mode.lora_B])
 
         if not trainable:
-            raise ValueError(f"Episode index {episode_idx} invalid")
+            raise ValueError(f"Invalid episode index {episode_idx}")
 
         optimizer = torch.optim.Adam(trainable, lr=lr)
 
@@ -229,31 +185,25 @@ class EpisodicMemorySystem(nn.Module):
             layer.set_alphas(alphas)
 
         self.train()
-
         for epoch in range(num_epochs):
             optimizer.zero_grad()
-
             input_ids = episode_tokens[:-1]
             targets = episode_tokens[1:]
-
             outputs = self.base_model(input_ids.unsqueeze(0))
             logits = outputs.logits if hasattr(outputs, 'logits') else outputs[0]
             logits = logits[0]
-
             loss = F.cross_entropy(logits, targets)
             loss.backward()
             optimizer.step()
-
             if (epoch + 1) % 10 == 0:
                 print(f"  Ep {epoch+1}/{num_epochs} | Loss: {loss.item():.4f}")
-
         self.eval()
 
     @torch.no_grad()
     def generate(self, input_ids: torch.Tensor, max_new_tokens: int = 50,
-                 temperature: float = 1.0, alphas: Optional[List[float]] = None,
-                 device: str = "cuda") -> torch.Tensor:
+                 temperature: float = 1.0, alphas: Optional[List[float]] = None) -> torch.Tensor:
         """Autoregressive generation with manual episode blending."""
+        device = next(self.parameters()).device
         input_ids = input_ids.to(device)
 
         if alphas is not None:
@@ -261,7 +211,6 @@ class EpisodicMemorySystem(nn.Module):
                 self.episodic_layers[str(idx)].set_alphas(alphas)
 
         generated = input_ids.clone()
-
         for _ in range(max_new_tokens):
             outputs = self.base_model(generated.unsqueeze(0))
             logits = outputs.logits if hasattr(outputs, 'logits') else outputs[0]
@@ -269,5 +218,4 @@ class EpisodicMemorySystem(nn.Module):
             probs = F.softmax(next_logits, dim=-1)
             next_token = torch.multinomial(probs, num_samples=1)
             generated = torch.cat([generated, next_token], dim=0)
-
         return generated
