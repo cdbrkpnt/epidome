@@ -14,7 +14,7 @@ from eval import run_eval_suite
 # changes are needed beyond this string; layer_indices below scale to
 # whichever model's actual depth (n_layer). gpt2-large needs more Colab
 # GPU memory/time -- drop rank or num_modes if you hit OOM.
-MODEL_NAME = "gpt2-medium"
+MODEL_NAME = "gpt2-large"
 
 
 def run():
