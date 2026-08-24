@@ -401,6 +401,45 @@ class EpisodicMemorySystem(nn.Module):
         stacked = torch.stack(list(captured.values()), dim=0)  # (num_layers, num_episodes, num_modes)
         return stacked.mean(dim=0).flatten()  # (num_episodes * num_modes,)
 
+    @torch.no_grad()
+    def compute_resonance_baseline(self, neutral_text_ids: torch.Tensor) -> torch.Tensor:
+        """Per-episode 'ambient' resonance, averaged over every position of a
+        neutral reference text (not drawn from any episode). Used to
+        calibrate is_saddle/dominant-episode comparisons across episodes.
+
+        Raw cosine-similarity resonance is NOT guaranteed to be on a
+        comparable scale between episodes: some resonance-key directions are
+        simply closer to typical hidden states than others, independent of
+        true topical relevance to that episode. On a larger base model this
+        showed up as one episode's raw resonance staying highest regardless
+        of which alpha was active, and a fixed threshold (e.g. "resonance >
+        0.3") that worked on a smaller model no longer meaningfully
+        separating saddle from non-saddle states. Subtracting each episode's
+        own baseline centers its resonance around 0, so `resonance -
+        baseline` is comparable across episodes regardless of each key's
+        ambient similarity level.
+        """
+        device = next(self.parameters()).device
+        captured = {}
+
+        def make_hook(idx):
+            def hook(module, inp, out):
+                res = module.compute_all_resonances(inp[0])  # (1, seq, num_episodes, num_modes)
+                captured[idx] = res[0].mean(dim=0)  # (num_episodes, num_modes), averaged over seq
+            return hook
+
+        hooks = []
+        for idx in self.layer_indices:
+            hooks.append(self.episodic_layers[str(idx)].register_forward_hook(make_hook(idx)))
+
+        _ = self.base_model(neutral_text_ids.unsqueeze(0).to(device))
+
+        for h in hooks:
+            h.remove()
+
+        stacked = torch.stack(list(captured.values()), dim=0)  # (num_layers, num_episodes, num_modes)
+        return stacked.mean(dim=0).mean(dim=-1)  # (num_episodes,)
+
     @staticmethod
     def _saddle_bonus(per_episode_resonance: torch.Tensor) -> torch.Tensor:
         """Generalizes min(res_A, res_B) to N episodes as the *second-highest*

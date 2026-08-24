@@ -132,7 +132,7 @@ def saddle_novelty_test(system, tokenizer, episode_a_tokens, episode_b_tokens,
 @torch.no_grad()
 def resonance_flip_test(system, tokenizer, prompt_ids, from_episode: int, to_episode: int,
                          switch_after_tokens: int = 15, max_new_tokens: int = 20,
-                         temperature: float = 0.9) -> Dict:
+                         temperature: float = 0.9, resonance_baseline=None) -> Dict:
     """Generates under alphas favoring `from_episode`, switches to
     `to_episode` mid-generation (mirroring the manual-drift demo), and
     measures how many tokens after the switch it takes for the model's own
@@ -140,7 +140,15 @@ def resonance_flip_test(system, tokenizer, prompt_ids, from_episode: int, to_epi
     EpisodicMemorySystem._resonance_features) to actually flip toward the
     new episode -- as opposed to just following the alpha gate. A fast flip
     indicates resonance is tracking real content shifts in the hidden
-    states, not passively mirroring whatever alpha was set."""
+    states, not passively mirroring whatever alpha was set.
+
+    If `resonance_baseline` (from EpisodicMemorySystem.compute_resonance_baseline)
+    is supplied, dominance is judged on CALIBRATED resonance (raw - baseline)
+    instead of raw resonance -- raw cosine-similarity resonance isn't
+    guaranteed comparable across episodes, so without calibration whichever
+    episode's key has the highest ambient similarity can stay "dominant"
+    regardless of the actual alpha switch (observed on a larger base model
+    as the flip never firing in either direction)."""
     device = next(system.parameters()).device
     num_episodes = len(system.episodes_metadata)
     num_modes = system.num_modes
@@ -164,7 +172,9 @@ def resonance_flip_test(system, tokenizer, prompt_ids, from_episode: int, to_epi
     for step in range(max_new_tokens):
         resonance = system._resonance_features(generated)
         per_episode_mean = resonance.view(num_episodes, num_modes).mean(dim=-1)
-        dominant = int(torch.argmax(per_episode_mean).item())
+        judged = per_episode_mean - resonance_baseline.to(per_episode_mean.device) \
+            if resonance_baseline is not None else per_episode_mean
+        dominant = int(torch.argmax(judged).item())
         per_step_resonance.append([round(v, 4) for v in per_episode_mean.tolist()])
         if flip_token is None and dominant == to_episode:
             flip_token = step
@@ -184,7 +194,7 @@ def resonance_flip_test(system, tokenizer, prompt_ids, from_episode: int, to_epi
 
 def run_eval_suite(system, tokenizer, episode_texts: Dict[str, str],
                     episode_ids_by_name: Dict[str, int], prompt_ids,
-                    n_novelty: int = 2, max_new_tokens: int = 100) -> Dict:
+                    n_novelty: int = 2, max_new_tokens: int = 100, resonance_baseline=None) -> Dict:
     """Runs all three tests between the first two named episodes and prints
     a pass/fail summary against the targets: purity log-likelihood margin
     > 0, blend novelty exceeds the pure-mode baseline by >20 points, flip
@@ -238,13 +248,15 @@ def run_eval_suite(system, tokenizer, episode_texts: Dict[str, str],
     print("\n" + "=" * 60)
     print("RESONANCE FLIP TEST (target <3 tokens to flip)")
     print("=" * 60)
-    flip_ab = resonance_flip_test(system, tokenizer, prompt_ids, from_episode=idx_a, to_episode=idx_b)
+    flip_ab = resonance_flip_test(system, tokenizer, prompt_ids, from_episode=idx_a, to_episode=idx_b,
+                                   resonance_baseline=resonance_baseline)
     flip_str = f"{flip_ab['flip_token']} tokens" if flip_ab['flip_token'] is not None else "never flipped"
     passed = flip_ab['flip_token'] is not None and flip_ab['flip_token'] < 3
     print(f"  {name_a} -> {name_b}: flipped after {flip_str} -> {'PASS' if passed else 'FAIL'}")
     print(f"    resonance trail (per episode, per step): {flip_ab['per_step_resonance'][:8]}")
     print(f"    text: {_snippet(flip_ab['text'])}")
-    flip_ba = resonance_flip_test(system, tokenizer, prompt_ids, from_episode=idx_b, to_episode=idx_a)
+    flip_ba = resonance_flip_test(system, tokenizer, prompt_ids, from_episode=idx_b, to_episode=idx_a,
+                                   resonance_baseline=resonance_baseline)
     flip_str = f"{flip_ba['flip_token']} tokens" if flip_ba['flip_token'] is not None else "never flipped"
     passed = flip_ba['flip_token'] is not None and flip_ba['flip_token'] < 3
     print(f"  {name_b} -> {name_a}: flipped after {flip_str} -> {'PASS' if passed else 'FAIL'}")

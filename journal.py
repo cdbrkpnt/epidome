@@ -232,11 +232,22 @@ class Journal:
 @torch.no_grad()
 def compute_generation_metrics(system, tokenizer, generated: torch.Tensor, prompt_len: int,
                                 alphas: List[float], temperature: float,
-                                episode_names: List[str]) -> Dict:
+                                episode_names: List[str],
+                                resonance_baseline: Optional[torch.Tensor] = None,
+                                saddle_margin: float = 0.05) -> Dict:
     """Computes the metrics needed for log_generation() from a finished
     generation: avg_perplexity (under the given alphas), resonance_entropy
     and is_saddle (from the model's own resonance signal at the final
-    position), and dominant_episode (highest alpha)."""
+    position), and dominant_episode (highest alpha).
+
+    is_saddle uses CALIBRATED resonance (raw - resonance_baseline) when a
+    baseline is supplied -- see EpisodicMemorySystem.compute_resonance_baseline
+    for why: raw cosine-similarity resonance isn't guaranteed comparable
+    across episodes, so a fixed absolute threshold (the pre-calibration
+    behavior below, kept as a fallback) can systematically favor whichever
+    episode's key has the highest ambient similarity regardless of actual
+    content relevance -- observed on a larger base model as is_saddle never
+    firing despite genuinely blended generations."""
     device = next(system.parameters()).device
     for idx in system.layer_indices:
         system.episodic_layers[str(idx)].set_alphas(alphas)
@@ -253,8 +264,14 @@ def compute_generation_metrics(system, tokenizer, generated: torch.Tensor, promp
     per_episode = resonance.view(len(episode_names), system.num_modes).mean(dim=-1)
     probs = torch.softmax(per_episode, dim=-1)
     resonance_entropy = float(-(probs * (probs + 1e-9).log()).sum())
-    sorted_vals, _ = torch.sort(per_episode, descending=True)
-    is_saddle = bool(sorted_vals.numel() > 1 and sorted_vals[0] > 0.3 and sorted_vals[1] > 0.3)
+
+    if resonance_baseline is not None:
+        calibrated = per_episode - resonance_baseline.to(per_episode.device)
+        sorted_vals, _ = torch.sort(calibrated, descending=True)
+        is_saddle = bool(sorted_vals.numel() > 1 and sorted_vals[0] > saddle_margin and sorted_vals[1] > saddle_margin)
+    else:
+        sorted_vals, _ = torch.sort(per_episode, descending=True)
+        is_saddle = bool(sorted_vals.numel() > 1 and sorted_vals[0] > 0.3 and sorted_vals[1] > 0.3)
     dominant_episode = episode_names[int(torch.argmax(per_episode).item())]
 
     return {

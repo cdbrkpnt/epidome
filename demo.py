@@ -110,6 +110,16 @@ def run():
     prompt = "The judgment of the heart"
     prompt_ids = torch.tensor(tokenizer.encode(prompt), dtype=torch.long)
 
+    # Calibrates is_saddle / resonance-flip-dominance comparisons across
+    # episodes: raw cosine-similarity resonance isn't guaranteed comparable
+    # between episodes (some resonance-key directions are just closer to
+    # typical hidden states than others), which showed up on gpt2-large as
+    # is_saddle never firing and the flip test never flipping despite
+    # genuinely blended generations. See compute_resonance_baseline's
+    # docstring.
+    resonance_baseline = system.compute_resonance_baseline(prompt_ids)
+    print(f"  Resonance baseline (per episode): {[round(v, 4) for v in resonance_baseline.tolist()]}")
+
     def show(label, alphas, temp=0.8, tokens=40, log_pair=False):
         for idx in system.layer_indices:
             system.episodic_layers[str(idx)].use_episodes = True
@@ -122,7 +132,8 @@ def run():
         print(text)
 
         metrics = compute_generation_metrics(system, tokenizer, out, prompt_len=len(prompt_ids),
-                                              alphas=alphas, temperature=temp, episode_names=episode_names)
+                                              alphas=alphas, temperature=temp, episode_names=episode_names,
+                                              resonance_baseline=resonance_baseline)
         novelty = None
         episode_a = episode_b = None
         if log_pair:
@@ -177,7 +188,7 @@ def run():
     print("EVALUATION HARNESS")
     print("="*60)
     run_eval_suite(
-        system, tokenizer,
+        system, tokenizer, resonance_baseline=resonance_baseline,
         episode_texts={"legal": legal_text, "myth": myth_text},
         episode_ids_by_name={"legal": idx_legal, "myth": idx_myth},
         prompt_ids=prompt_ids,
@@ -251,9 +262,13 @@ def run():
     # gpt2-medium's perplexity distribution under a multi-episode blend runs
     # higher than gpt2's, and 30 samples at threshold=40/temp 1.1-1.6 only
     # found 2/30 passing proto-sequences (need >=3) on Medium in practice.
+    # crystallize_lr raised 0.1 -> 0.35: on gpt2-large (hidden_dim=1280,
+    # 36 layers) the default produced an unmeasurable held-out perplexity
+    # change (8.303 -> 8.304) after one sleep cycle -- delta_W's effect on
+    # the forward pass is proportionally weaker at this scale.
     system.sleep(sleep_prompts, tokenizer, num_samples=50, max_tokens=30,
                  ppl_threshold=80.0, temp_min=1.0, temp_max=1.3, rank=4,
-                 crystallize_lr=0.1, prune_gamma=0.5, prune_threshold=1e-3)
+                 crystallize_lr=0.35, prune_gamma=0.5, prune_threshold=1e-3)
 
     post_sleep_ppl = measure_base_perplexity(held_out_ids)
     journal.log_sleep_cycle("legal", pre_perplexity=pre_sleep_ppl, post_perplexity=post_sleep_ppl)
