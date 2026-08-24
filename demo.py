@@ -10,6 +10,7 @@ from episodic_memory import EpisodicMemorySystem
 from eval import run_eval_suite, _ngrams
 from journal import Journal, compute_generation_metrics
 from meta import MetaCognitionLayer
+from experiment import run_experiment, summarize_and_test, print_report
 
 # "gpt2" (124M), "gpt2-medium" (355M), or "gpt2-large" (774M) -- all share
 # the same GPT2LMHeadModel architecture (transformer.h[i].mlp), so no code
@@ -63,15 +64,33 @@ def run():
     )
     tok_myth = torch.tensor(tokenizer.encode(myth_text), dtype=torch.long)
 
-    episode_names = ["legal", "myth"]
+    # Episode C: Crime-drama dialogue, cleaned from an auto-captioned movie
+    # transcript (movie-dialogue.txt) -- stripped of [Music]/[Applause]/[__]
+    # noise. Distinctive register: colloquial, unpunctuated, confrontational
+    # spoken dialogue, quite unlike legal's formal register or myth's archaic
+    # one -- a useful third contrast point.
+    drama_text = (
+        "are you serious guess what that doesn't make me happy Rob in fact you have created the opposite "
+        "did somebody get hurt in the process Tesa what are you talking about however you got this money "
+        "robbing stealing did you kill someone to get this money if you want me to be clear Tesa listen to "
+        "me nobody got hurt all right and this is how I'm going to make my money and you know I've been "
+        "unsuccessful looking for work oh God don't give me all that crap since when were you really "
+        "serious about finding a job Rob with your record if you get caught you will get a life sentence "
+        "for sure"
+    )
+    tok_drama = torch.tensor(tokenizer.encode(drama_text), dtype=torch.long)
+
+    episode_names = ["legal", "myth", "drama"]
     journal = Journal("/content/epidome/journal.db")
 
     # Encode
     print("\n[1] Encoding episodes...")
     idx_legal = system.encode_episode(tok_legal, name="legal")
     idx_myth = system.encode_episode(tok_myth, name="myth")
+    idx_drama = system.encode_episode(tok_drama, name="drama")
     print(f"  Episode 'legal' encoded at index {idx_legal}")
     print(f"  Episode 'myth' encoded at index {idx_myth}")
+    print(f"  Episode 'drama' encoded at index {idx_drama}")
 
     # Train
     print("\n[2] Training episodic LoRA modes...")
@@ -79,6 +98,13 @@ def run():
     system.train_episode(tok_legal, idx_legal, num_epochs=80, lr=1e-3, device=device)
     print("  Training myth...")
     system.train_episode(tok_myth, idx_myth, num_epochs=80, lr=1e-3, device=device)
+    print("  Training drama...")
+    system.train_episode(tok_drama, idx_drama, num_epochs=80, lr=1e-3, device=device)
+
+    num_episodes = len(episode_names)
+
+    def pure_alphas(idx):
+        return [1.0 if i == idx else 0.0 for i in range(num_episodes)]
 
     # Generation helper
     prompt = "The judgment of the heart"
@@ -123,19 +149,27 @@ def run():
     print(tokenizer.decode(out.cpu().tolist(), skip_special_tokens=True))
 
     # Pure episodes
-    show("PURE LEGAL", [1.0, 0.0], temp=0.8)
-    show("PURE MYTH", [0.0, 1.0], temp=0.8)
+    show("PURE LEGAL", pure_alphas(idx_legal), temp=0.8)
+    show("PURE MYTH", pure_alphas(idx_myth), temp=0.8)
+    show("PURE DRAMA", pure_alphas(idx_drama), temp=0.8)
 
-    # Saddle blend
-    show("BLENDED SADDLE", [0.5, 0.5], temp=1.1, log_pair=True)
+    # Saddle blend (legal + myth, as in earlier runs -- drama weight 0)
+    blend_legal_myth = [0.0] * num_episodes
+    blend_legal_myth[idx_legal] = 0.5
+    blend_legal_myth[idx_myth] = 0.5
+    show("BLENDED SADDLE", blend_legal_myth, temp=1.1, log_pair=True)
 
-    # Manual drift
+    # Omega: all three episodes blended uniformly
+    show("OMEGA: all episodes blended", [1.0 / num_episodes] * num_episodes, temp=1.3)
+
+    # Manual drift: legal -> myth -> drama
     print("\n" + "="*60)
-    print("MANUAL DRIFT: Legal -> Myth mid-generation")
+    print("MANUAL DRIFT: Legal -> Myth -> Drama mid-generation")
     print("="*60)
     gen = prompt_ids.to(device)
-    gen = system.generate(gen, max_new_tokens=20, temperature=0.9, alphas=[1.0, 0.0])
-    gen = system.generate(gen, max_new_tokens=25, temperature=0.9, alphas=[0.0, 1.0])
+    gen = system.generate(gen, max_new_tokens=15, temperature=0.9, alphas=pure_alphas(idx_legal))
+    gen = system.generate(gen, max_new_tokens=15, temperature=0.9, alphas=pure_alphas(idx_myth))
+    gen = system.generate(gen, max_new_tokens=15, temperature=0.9, alphas=pure_alphas(idx_drama))
     print(tokenizer.decode(gen.cpu().tolist(), skip_special_tokens=True))
 
     # Evaluation harness: quantitative evidence the saddle is real
@@ -252,6 +286,22 @@ def run():
     except ValueError as e:
         print(f"  Cognitive map skipped: {e}")
     journal.close()
+
+    # Phenomenological experiment: System A (ours) vs. System B (naive RAG
+    # baseline). num_samples kept small (5) for demo runtime -- raise it if
+    # you have the time/compute budget, see experiment.py's docstring.
+    print("\n" + "="*60)
+    print("PHENOMENOLOGICAL EXPERIMENT: weight-space blend vs. RAG baseline")
+    print("="*60)
+    exp_result = run_experiment(
+        system, tokenizer, episode_texts={"legal": legal_text, "myth": myth_text},
+        prompt_ids=prompt_ids, alphas_blend=blend_legal_myth, num_samples=5, max_new_tokens=60,
+        csv_path="/content/epidome/phenomenological_experiment.csv",
+    )
+    print(f"  Wrote {len(exp_result['rows'])} rows to {exp_result['csv_path']} "
+          f"(fill in the *_rating columns yourself for a real human-eval comparison)")
+    proxy_results = summarize_and_test(exp_result["rows"], metric="proxy")
+    print_report(proxy_results, "AUTOMATED PROXY METRICS (System A vs. System B)")
 
 
 if __name__ == "__main__":
