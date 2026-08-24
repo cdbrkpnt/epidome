@@ -1,0 +1,200 @@
+"""
+Auto episode injection: automatically decide, from incoming context, whether
+to create a new episode or refine an existing one -- instead of a human
+manually calling encode_episode()/train_episode() for every new piece of
+text.
+
+Two decisions per incoming context:
+
+1. NOVELTY CHECK: how strongly does this text resonate with each existing
+   episode, calibrated against each episode's ambient baseline (same
+   calibration as episodic_memory.compute_resonance_baseline / the
+   is_saddle fix)? If nothing resonates above `novelty_threshold`, the
+   context represents a genuinely new cognitive mode -- auto-create a new
+   episode from it.
+
+2. REFINEMENT: if the context DOES resonate strongly with an existing
+   episode, treat that as "the same episode, more of it" -- refine that
+   episode's LoRA weights with a few extra epochs on the new text (a form
+   of online/incremental adaptation) rather than creating a near-duplicate
+   episode. This is the "thought refinement" loop: episodes sharpen over
+   repeated exposure to related context instead of only being fixed at
+   creation time.
+
+Every injection decision is logged (append-only, in memory + optionally to
+a Journal) so the sequence of auto-created/refined episodes is inspectable.
+"""
+import re
+import time
+from typing import Dict, List, Optional
+
+import torch
+
+
+def _auto_name(text: str, existing_names: List[str]) -> str:
+    """Derives a short episode name from the text's first few content words
+    (no external LLM call available to summarize it), disambiguating
+    against existing names with a numeric suffix if needed."""
+    words = re.findall(r"[a-zA-Z']+", text.lower())
+    stop = {"the", "a", "an", "of", "and", "to", "in", "is", "was", "for", "on", "with", "as", "by", "at"}
+    content = [w for w in words if w not in stop][:3]
+    base = "_".join(content) if content else "episode"
+    name = base
+    n = 1
+    while name in existing_names:
+        n += 1
+        name = f"{base}_{n}"
+    return name
+
+
+class AutoEpisodeInjector:
+    """Wraps an EpisodicMemorySystem + tokenizer, tracking a resonance
+    baseline (recomputed lazily whenever the episode set changes) and an
+    injection log."""
+
+    def __init__(self, system, tokenizer, device: str = "cuda",
+                 novelty_threshold: float = 0.05, refine_threshold: float = 0.15,
+                 min_tokens: int = 8, encode_num_epochs: int = 60, encode_lr: float = 1e-3,
+                 refine_num_epochs: int = 15, refine_lr: float = 5e-4):
+        self.system = system
+        self.tokenizer = tokenizer
+        self.device = device
+        self.novelty_threshold = novelty_threshold
+        self.refine_threshold = refine_threshold
+        self.min_tokens = min_tokens
+        self.encode_num_epochs = encode_num_epochs
+        self.encode_lr = encode_lr
+        self.refine_num_epochs = refine_num_epochs
+        self.refine_lr = refine_lr
+
+        self.episode_names: List[str] = []
+        self.episode_idx: Dict[str, int] = {}
+        self.episode_texts: Dict[str, str] = {}
+        self._baseline_prompt_ids: Optional[torch.Tensor] = None
+        self._baseline: Optional[torch.Tensor] = None
+        self.log: List[Dict] = []
+
+    def seed(self, name: str, text: str):
+        """Registers an already-existing episode (e.g. one of demo.py's
+        defaults) so the injector's bookkeeping and baseline calibration
+        stay consistent with the live system."""
+        idx = next((m["idx"] for m in self.system.episodes_metadata if m["name"] == name), None)
+        if idx is None:
+            raise ValueError(f"'{name}' is not an encoded episode on this system yet.")
+        self.episode_names.append(name)
+        self.episode_idx[name] = idx
+        self.episode_texts[name] = text
+        self._baseline = None
+
+    def _resonance_against_all(self, text_ids: torch.Tensor) -> torch.Tensor:
+        """Mean per-episode resonance over every position of `text_ids`
+        (same computation as compute_resonance_baseline, but for the
+        incoming context rather than a neutral reference)."""
+        device = next(self.system.parameters()).device
+        captured = {}
+
+        def make_hook(idx):
+            def hook(module, inp, out):
+                res = module.compute_all_resonances(inp[0])
+                captured[idx] = res[0].mean(dim=0)
+            return hook
+
+        hooks = [self.system.episodic_layers[str(idx)].register_forward_hook(make_hook(idx))
+                 for idx in self.system.layer_indices]
+        with torch.no_grad():
+            _ = self.system.base_model(text_ids.unsqueeze(0).to(device))
+        for h in hooks:
+            h.remove()
+
+        stacked = torch.stack(list(captured.values()), dim=0)
+        return stacked.mean(dim=0).mean(dim=-1)  # (num_episodes,)
+
+    def _ensure_baseline(self, prompt_ids: torch.Tensor):
+        if self._baseline is None or self._baseline_prompt_ids is None or \
+                not torch.equal(self._baseline_prompt_ids, prompt_ids):
+            if self.episode_names:
+                self._baseline = self.system.compute_resonance_baseline(prompt_ids)
+                self._baseline_prompt_ids = prompt_ids
+
+    def observe(self, context_text: str, neutral_reference: Optional[str] = None) -> Dict:
+        """Processes one incoming piece of context: decides new-episode vs.
+        refine-existing vs. skip (too short / too similar to skip
+        refining), acts on that decision, and returns a log entry describing
+        what happened."""
+        neutral_reference = neutral_reference or context_text
+        ref_ids = torch.tensor(self.tokenizer.encode(neutral_reference), dtype=torch.long)
+        context_ids = torch.tensor(self.tokenizer.encode(context_text), dtype=torch.long)
+
+        if context_ids.numel() < self.min_tokens:
+            entry = {"action": "skipped", "reason": "too short", "text": context_text[:80],
+                      "timestamp": time.time()}
+            self.log.append(entry)
+            return entry
+
+        if not self.episode_names:
+            entry = self._create_episode(context_text, context_ids)
+            self.log.append(entry)
+            return entry
+
+        self._ensure_baseline(ref_ids)
+        raw_resonance = self._resonance_against_all(context_ids)
+        calibrated = raw_resonance - self._baseline
+        best_idx = int(torch.argmax(calibrated).item())
+        best_score = float(calibrated[best_idx].item())
+        best_name = self.episode_names[best_idx]
+
+        if best_score > self.refine_threshold:
+            entry = self._refine_episode(best_name, context_text, context_ids, best_score)
+        elif best_score < self.novelty_threshold:
+            entry = self._create_episode(context_text, context_ids, best_match=best_name, best_score=best_score)
+        else:
+            entry = {"action": "skipped", "reason": "ambiguous (between novel and a refinement match)",
+                      "best_match": best_name, "score": round(best_score, 4),
+                      "text": context_text[:80], "timestamp": time.time()}
+        self.log.append(entry)
+        return entry
+
+    def _create_episode(self, text: str, token_ids: torch.Tensor,
+                         best_match: Optional[str] = None, best_score: Optional[float] = None) -> Dict:
+        name = _auto_name(text, self.episode_names)
+        idx = self.system.encode_episode(token_ids, name=name)
+        self.system.train_episode(token_ids, idx, num_epochs=self.encode_num_epochs,
+                                   lr=self.encode_lr, device=self.device)
+        self.episode_names.append(name)
+        self.episode_idx[name] = idx
+        self.episode_texts[name] = text
+        self._baseline = None  # stale -- episode set changed
+        return {
+            "action": "created", "episode": name, "flat_idx": idx,
+            "nearest_existing": best_match, "nearest_score": round(best_score, 4) if best_score is not None else None,
+            "text": text[:80], "timestamp": time.time(),
+        }
+
+    def _refine_episode(self, name: str, new_text: str, new_ids: torch.Tensor, score: float) -> Dict:
+        """Incrementally fine-tunes an existing episode's LoRA weights on
+        additional context that strongly resonates with it -- fewer epochs
+        and a lower lr than initial encoding, since this is a nudge, not a
+        from-scratch fit. Combines the episode's accumulated text for
+        logging (the training itself only sees the new text, since
+        re-running k-means/training on the concatenation would risk
+        destabilizing what the episode already learned)."""
+        idx = self.episode_idx[name]
+        self.system.train_episode(new_ids, idx, num_epochs=self.refine_num_epochs,
+                                   lr=self.refine_lr, device=self.device)
+        self.episode_texts[name] = self.episode_texts.get(name, "") + " " + new_text
+        return {
+            "action": "refined", "episode": name, "flat_idx": idx, "resonance_score": round(score, 4),
+            "text": new_text[:80], "timestamp": time.time(),
+        }
+
+    def summary(self) -> str:
+        lines = [f"Episodes ({len(self.episode_names)}): {self.episode_names}", "Recent activity:"]
+        for entry in self.log[-10:]:
+            if entry["action"] == "created":
+                lines.append(f"  + created '{entry['episode']}' (nearest existing: "
+                              f"{entry['nearest_existing']} @ {entry['nearest_score']})")
+            elif entry["action"] == "refined":
+                lines.append(f"  ~ refined '{entry['episode']}' (score {entry['resonance_score']})")
+            else:
+                lines.append(f"  - skipped: {entry.get('reason')}")
+        return "\n".join(lines)

@@ -10,6 +10,7 @@ from episodic_memory import EpisodicMemorySystem
 from eval import run_eval_suite, _ngrams
 from journal import Journal, compute_generation_metrics
 from meta import MetaCognitionLayer
+from auto_inject import AutoEpisodeInjector
 from experiment import run_experiment, summarize_and_test, print_report
 
 # "gpt2" (124M), "gpt2-medium" (355M), or "gpt2-large" (774M) -- all share
@@ -347,6 +348,43 @@ def run():
           f"(fill in the *_rating columns yourself for a real human-eval comparison)")
     proxy_results = summarize_and_test(exp_result["rows"], metric="proxy")
     print_report(proxy_results, "AUTOMATED PROXY METRICS (System A vs. System B)")
+
+    # Auto episode injection: instead of manually calling encode_episode/
+    # train_episode, feed incoming text to an AutoEpisodeInjector and let it
+    # decide whether the text is novel (create a new episode) or resonates
+    # strongly with an existing one (refine that episode incrementally --
+    # the "thought refinement" loop).
+    print("\n" + "="*60)
+    print("AUTO EPISODE INJECTION")
+    print("="*60)
+    injector = AutoEpisodeInjector(system, tokenizer, device=device)
+    for name, text in [("legal", legal_text), ("myth", myth_text),
+                        ("drama", drama_text), ("gita", gita_text)]:
+        injector.seed(name, text)
+
+    # Near-duplicate of the legal episode -- should refine 'legal' rather
+    # than create a redundant new episode.
+    near_duplicate_legal = (
+        "The defendant hereby moves this Court for an order dismissing the complaint "
+        "for lack of subject matter jurisdiction, as the applicable statutory framework "
+        "does not confer standing upon the plaintiff to bring this cause of action."
+    )
+    entry_refine = injector.observe(near_duplicate_legal)
+    print(f"  Observed near-duplicate legal text -> {entry_refine['action']}"
+          + (f" '{entry_refine.get('episode')}'" if entry_refine.get('episode') else ""))
+
+    # Genuinely novel register (neither legal, myth, drama, nor gita) --
+    # should create a new episode.
+    novel_text = (
+        "Recipe: whisk three eggs with a pinch of salt, fold in grated parmesan "
+        "and chopped chives, then pour into a hot buttered pan over low heat, "
+        "stirring gently until the curds form soft ribbons."
+    )
+    entry_create = injector.observe(novel_text)
+    print(f"  Observed a genuinely novel (recipe) text -> {entry_create['action']}"
+          + (f" '{entry_create.get('episode')}'" if entry_create.get('episode') else ""))
+
+    print(f"\n{injector.summary()}")
 
 
 if __name__ == "__main__":
