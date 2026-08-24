@@ -128,9 +128,9 @@ def run():
         "The defendant approached the scales",
         "Upon the record of the divine court",
     ]
-    system.sleep(sleep_prompts, tokenizer, num_samples=20, max_tokens=30,
-                 ppl_threshold=20.0, rank=4, crystallize_lr=0.1,
-                 prune_gamma=0.5, prune_threshold=1e-3)
+    system.sleep(sleep_prompts, tokenizer, num_samples=30, max_tokens=30,
+                 ppl_threshold=40.0, temp_min=1.1, temp_max=1.6, rank=4,
+                 crystallize_lr=0.1, prune_gamma=0.5, prune_threshold=1e-3)
 
     print("\n--- Post-sleep base generation (no episodic gating) ---")
     for idx in system.layer_indices:

@@ -458,11 +458,18 @@ class EpisodicMemorySystem(nn.Module):
                 log_probs.append(log_prob)
                 nlls.append(token_nll)
 
-            perplexity = torch.exp(torch.stack(nlls).mean())
+            mean_nll = torch.stack(nlls).mean()
+            perplexity = torch.exp(mean_nll)  # kept only for logging
             mean_entropy = torch.stack(entropies).mean()
             mean_temp = torch.stack(temps).mean()
             temp_penalty = temp_lambda * (mean_temp - 1.0) ** 2
-            reward = (-perplexity + entropy_lambda * mean_entropy - temp_penalty).item()
+            # Reward on -mean_nll (not -perplexity): perplexity = exp(nll) swings by
+            # ~1-1.5 across rollouts, which swamps the entropy bonus (capped at
+            # entropy_lambda * ln(num_episodes)) regardless of entropy_lambda's
+            # value, causing the controller to collapse alphas onto a single
+            # episode to avoid occasional high-perplexity blends. -mean_nll has a
+            # much flatter, more linear scale that lets entropy actually compete.
+            reward = (-mean_nll + entropy_lambda * mean_entropy - temp_penalty).item()
 
             advantage = reward - baseline
             baseline = 0.9 * baseline + 0.1 * reward
@@ -487,11 +494,16 @@ class EpisodicMemorySystem(nn.Module):
     # ------------------------------------------------------------------
 
     def sleep_explore(self, prompts: List[str], tokenizer, num_samples: int = 20,
-                       max_tokens: int = 30, ppl_threshold: float = 20.0) -> List[Tuple[torch.Tensor, List[float]]]:
-        """Phase 1: randomly blend 2-4 episodes at high temperature, generate
+                       max_tokens: int = 30, ppl_threshold: float = 40.0,
+                       temp_min: float = 1.1, temp_max: float = 1.6) -> List[Tuple[torch.Tensor, List[float]]]:
+        """Phase 1: randomly blend 2-4 episodes at elevated temperature, generate
         synthetic sequences, and keep the ones that stay coherent (low
         perplexity) despite the multi-episode blend -- candidate evidence of
-        a genuine 'proto-mode' shared across episodes."""
+        a genuine 'proto-mode' shared across episodes. Defaults are tuned to
+        actually surface some proto-sequences on a small model like GPT-2
+        124M: temperature 1.5-2.0 with ppl_threshold=20 rarely produced any
+        passing sequences in practice, since that combination is too
+        incoherent for a model this size."""
         device = next(self.parameters()).device
         num_episodes = len(self.episodes_metadata)
         for idx in self.layer_indices:
@@ -506,7 +518,7 @@ class EpisodicMemorySystem(nn.Module):
             alphas = [0.0] * num_episodes
             for c, w in zip(chosen, weights):
                 alphas[c] = w
-            temperature = 1.5 + torch.rand(1).item() * 0.5  # [1.5, 2.0)
+            temperature = temp_min + torch.rand(1).item() * (temp_max - temp_min)
 
             prompt_text = prompts[int(torch.randint(0, len(prompts), (1,)).item())]
             prompt_ids = torch.tensor(tokenizer.encode(prompt_text), dtype=torch.long)
@@ -630,12 +642,13 @@ class EpisodicMemorySystem(nn.Module):
             layer.episodes[episode_idx] = (nn.ModuleList(kept), alpha)
 
     def sleep(self, prompts: List[str], tokenizer, num_samples: int = 20, max_tokens: int = 30,
-              ppl_threshold: float = 20.0, rank: int = 4, crystallize_lr: float = 0.1,
+              ppl_threshold: float = 40.0, temp_min: float = 1.1, temp_max: float = 1.6,
+              rank: int = 4, crystallize_lr: float = 0.1,
               prune_gamma: float = 0.5, prune_threshold: float = 1e-3):
         """Runs the full explore -> crystallize -> prune consolidation cycle."""
         print("[SLEEP] Phase 1: Exploration...")
-        proto = self.sleep_explore(prompts, tokenizer, num_samples=num_samples,
-                                    max_tokens=max_tokens, ppl_threshold=ppl_threshold)
+        proto = self.sleep_explore(prompts, tokenizer, num_samples=num_samples, max_tokens=max_tokens,
+                                    ppl_threshold=ppl_threshold, temp_min=temp_min, temp_max=temp_max)
         print(f"  Found {len(proto)} coherent proto-sequences")
         if len(proto) < 3:
             print("  Not enough proto-sequences. Skipping crystallization.")
