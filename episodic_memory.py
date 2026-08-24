@@ -31,7 +31,10 @@ class EpisodicMode(nn.Module):
         h_norm = h.norm(dim=-1, keepdim=True).clamp_min(1e-6)
         key_normed = self.resonance_key.to(h.device) / self.key_norm.to(h.device)
         cosine_sim = (h / h_norm) @ key_normed
-        return cosine_sim.squeeze(-1) / temperature
+        # cosine_sim is already (batch, seq): matmul against the 1D key_normed
+        # contracts the hidden dim without leaving a trailing singleton, so no
+        # squeeze is needed (and squeezing here would wrongly drop seq when seq==1).
+        return cosine_sim / temperature
 
 
 class EpisodicLayer(nn.Module):
