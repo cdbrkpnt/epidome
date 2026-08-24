@@ -83,11 +83,16 @@ def mode_purity_test(system, tokenizer, episode_tokens, alphas: List[float], pro
     }
 
 
-def _novelty(gen_ids: List[int], source_ngrams: set, n: int) -> Dict:
+def _snippet(text: str, width: int = 180) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= width else text[:width] + "..."
+
+
+def _novelty(gen_ids: List[int], source_ngrams: set, n: int, text: str = "") -> Dict:
     gen_ngrams = _ngrams(gen_ids, n)
     novel = sum(1 for g in gen_ngrams if g not in source_ngrams)
     novelty = novel / len(gen_ngrams) if gen_ngrams else 0.0
-    return {"novelty": novelty, "gen_ngrams": len(gen_ngrams), "novel": novel}
+    return {"novelty": novelty, "gen_ngrams": len(gen_ngrams), "novel": novel, "text": text}
 
 
 def saddle_novelty_test(system, tokenizer, episode_a_tokens, episode_b_tokens,
@@ -111,9 +116,13 @@ def saddle_novelty_test(system, tokenizer, episode_a_tokens, episode_b_tokens,
     gen_b = system.generate(prompt_ids, max_new_tokens=max_new_tokens,
                              temperature=temperature_pure, alphas=alphas_b)
 
-    blend = _novelty(_ids(gen_blend)[prompt_len:], source_ngrams, n)
-    pure_a = _novelty(_ids(gen_a)[prompt_len:], source_ngrams, n)
-    pure_b = _novelty(_ids(gen_b)[prompt_len:], source_ngrams, n)
+    blend_text = tokenizer.decode(_ids(gen_blend), skip_special_tokens=True)
+    a_text = tokenizer.decode(_ids(gen_a), skip_special_tokens=True)
+    b_text = tokenizer.decode(_ids(gen_b), skip_special_tokens=True)
+
+    blend = _novelty(_ids(gen_blend)[prompt_len:], source_ngrams, n, text=blend_text)
+    pure_a = _novelty(_ids(gen_a)[prompt_len:], source_ngrams, n, text=a_text)
+    pure_b = _novelty(_ids(gen_b)[prompt_len:], source_ngrams, n, text=b_text)
     baseline = (pure_a["novelty"] + pure_b["novelty"]) / 2
 
     return {
@@ -209,10 +218,12 @@ def run_eval_suite(system, tokenizer, episode_texts: Dict[str, str],
     print(f"  {name_a}: overlap = {purity_a['overlap']*100:.1f}% "
           f"({purity_a['matched']}/{purity_a['gen_words']} content words) "
           f"-> {'PASS' if purity_a['overlap'] > 0.6 else 'FAIL'}")
+    print(f"    text: {_snippet(purity_a['text'])}")
     purity_b = mode_purity_test(system, tokenizer, tok_b, alphas_b, prompt_ids, max_new_tokens=max_new_tokens)
     print(f"  {name_b}: overlap = {purity_b['overlap']*100:.1f}% "
           f"({purity_b['matched']}/{purity_b['gen_words']} content words) "
           f"-> {'PASS' if purity_b['overlap'] > 0.6 else 'FAIL'}")
+    print(f"    text: {_snippet(purity_b['text'])}")
 
     print("\n" + "=" * 60)
     print(f"SADDLE NOVELTY TEST ({n_novelty}-grams, target: blend exceeds pure-mode baseline by >20pts)")
@@ -220,11 +231,14 @@ def run_eval_suite(system, tokenizer, episode_texts: Dict[str, str],
     novelty = saddle_novelty_test(system, tokenizer, tok_a, tok_b, alphas_a, alphas_b, alphas_blend,
                                    prompt_ids, n=n_novelty, max_new_tokens=max_new_tokens)
     print(f"  pure {name_a} novelty:   {novelty['pure_a']['novelty']*100:.1f}%")
+    print(f"    text: {_snippet(novelty['pure_a']['text'])}")
     print(f"  pure {name_b} novelty:   {novelty['pure_b']['novelty']*100:.1f}%")
+    print(f"    text: {_snippet(novelty['pure_b']['text'])}")
     print(f"  baseline (avg pure):     {novelty['baseline_novelty']*100:.1f}%")
     print(f"  {name_a}+{name_b} blend novelty: {novelty['blend']['novelty']*100:.1f}% "
           f"(excess over baseline: {novelty['excess_novelty']*100:+.1f}pts) "
           f"-> {'PASS' if novelty['excess_novelty'] > 0.2 else 'FAIL'}")
+    print(f"    text: {_snippet(novelty['blend']['text'])}")
 
     print("\n" + "=" * 60)
     print("RESONANCE FLIP TEST (target <3 tokens to flip)")
@@ -233,10 +247,14 @@ def run_eval_suite(system, tokenizer, episode_texts: Dict[str, str],
     flip_str = f"{flip_ab['flip_token']} tokens" if flip_ab['flip_token'] is not None else "never flipped"
     passed = flip_ab['flip_token'] is not None and flip_ab['flip_token'] < 3
     print(f"  {name_a} -> {name_b}: flipped after {flip_str} -> {'PASS' if passed else 'FAIL'}")
+    print(f"    resonance trail (per episode, per step): {flip_ab['per_step_resonance'][:8]}")
+    print(f"    text: {_snippet(flip_ab['text'])}")
     flip_ba = resonance_flip_test(system, tokenizer, prompt_ids, from_episode=idx_b, to_episode=idx_a)
     flip_str = f"{flip_ba['flip_token']} tokens" if flip_ba['flip_token'] is not None else "never flipped"
     passed = flip_ba['flip_token'] is not None and flip_ba['flip_token'] < 3
     print(f"  {name_b} -> {name_a}: flipped after {flip_str} -> {'PASS' if passed else 'FAIL'}")
+    print(f"    resonance trail (per episode, per step): {flip_ba['per_step_resonance'][:8]}")
+    print(f"    text: {_snippet(flip_ba['text'])}")
 
     return {
         "purity": {name_a: purity_a, name_b: purity_b},
