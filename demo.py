@@ -9,6 +9,7 @@ sys.path.insert(0, "/content/epidome")
 from episodic_memory import EpisodicMemorySystem
 from eval import run_eval_suite, _ngrams
 from journal import Journal, compute_generation_metrics
+from meta import MetaCognitionLayer
 
 # "gpt2" (124M), "gpt2-medium" (355M), or "gpt2-large" (774M) -- all share
 # the same GPT2LMHeadModel architecture (transformer.h[i].mlp), so no code
@@ -162,6 +163,22 @@ def run():
     print(f"\n  alpha trajectory (last 10 steps): {history['alphas'][-10:]}")
     print(f"  saddle override active (last 10 steps): {history['saddle_override'][-10:]}")
     print(f"  temperature trajectory (last 10 steps): {history['temperature'][-10:]}")
+
+    # Meta-cognition: a trained model reads the controller's own trajectory
+    # and produces a stream-of-consciousness commentary about its state.
+    print("\n" + "="*60)
+    print("META-COGNITION")
+    print("="*60)
+    meta = MetaCognitionLayer(num_episodes=len(episode_names), d_model=128, seq_len=8)
+    print("  Training meta-cognition layer on synthetic (rule-labeled) trajectories...")
+    meta.train_on_synthetic(num_episodes_check=len(episode_names), num_samples=3000,
+                             num_epochs=30, lr=1e-3, device=device, seed=0)
+    feature_history = torch.tensor(
+        [a + r + [t] for a, r, t in zip(history["alphas"], history["resonance"], history["temperature"])],
+        dtype=torch.float32,
+    )
+    commentary = meta.comment(feature_history, episode_names, temperature_now=history["temperature"][-1])
+    print(f"\n  Commentary on the controller-guided generation above:\n  \"{commentary}\"")
 
     # Sleep phase: consolidate recurring multi-episode blends into the base
     print("\n" + "="*60)

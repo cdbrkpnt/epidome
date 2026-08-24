@@ -432,10 +432,11 @@ class EpisodicMemorySystem(nn.Module):
         alphas = torch.full((num_episodes,), 1.0 / num_episodes, device=device)
         rolling_nll = torch.tensor(2.0, device=device)
         override_remaining = 0
-        history = {"alphas": [], "temperature": [], "saddle_override": []}
+        history = {"alphas": [], "temperature": [], "saddle_override": [], "resonance": []}
 
         for _ in range(max_new_tokens):
             resonance = self._resonance_features(generated)
+            per_episode_resonance = resonance.view(num_episodes, num_modes).mean(dim=-1)
             features = torch.cat([resonance, rolling_nll.unsqueeze(0), alphas])
             override_active = override_remaining > 0
             new_alphas, temperature, _, saddle_intent = self.controller.act(
@@ -466,6 +467,7 @@ class EpisodicMemorySystem(nn.Module):
             history["alphas"].append([round(a, 3) for a in alphas.tolist()])
             history["temperature"].append(round(temperature_val, 3))
             history["saddle_override"].append(override_active)
+            history["resonance"].append([round(r, 4) for r in per_episode_resonance.tolist()])
 
         return generated, history
 
