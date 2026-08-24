@@ -1,0 +1,197 @@
+"""
+Evaluation harness for the Episodic Memory Hallucinator.
+
+Provides quantitative evidence for whether weight-space episodic blending is
+doing something qualitatively different from naive text interpolation /
+retrieval:
+
+- Mode Purity: does a "pure" episode blend actually reproduce that episode's
+  own style (n-gram overlap with its training text)?
+- Saddle Novelty: does a 50/50 blend produce genuinely new bigrams that
+  appear in neither source episode, rather than just recombining chunks of
+  one episode or the other?
+- Resonance Flip: after switching alphas mid-generation, how quickly does
+  the model's own resonance signal (not just the alpha gate) track the
+  switch?
+
+All tests operate on the *newly generated* tokens only (the prompt itself is
+excluded from n-gram counting, since it isn't evidence of episodic style).
+"""
+import torch
+from typing import Dict, List, Tuple
+
+
+def _ngrams(token_ids: List[int], n: int):
+    return set(tuple(token_ids[i:i + n]) for i in range(len(token_ids) - n + 1))
+
+
+def _ids(tokens) -> List[int]:
+    return tokens.cpu().tolist() if torch.is_tensor(tokens) else list(tokens)
+
+
+def mode_purity_test(system, tokenizer, episode_tokens, alphas: List[float], prompt_ids,
+                      n: int = 3, max_new_tokens: int = 100, temperature: float = 0.8) -> Dict:
+    """Generates under a (near-)pure episode blend and measures what fraction
+    of the newly generated n-grams also appear in that episode's own
+    training text -- i.e. how strongly the model has actually 'become' that
+    episode, versus just producing generic text."""
+    prompt_len = len(_ids(prompt_ids))
+    gen = system.generate(prompt_ids, max_new_tokens=max_new_tokens,
+                           temperature=temperature, alphas=alphas)
+    gen_ids = _ids(gen)[prompt_len:]
+    episode_ids = _ids(episode_tokens)
+
+    gen_ngrams = _ngrams(gen_ids, n)
+    episode_ngrams = _ngrams(episode_ids, n)
+    matched = sum(1 for g in gen_ngrams if g in episode_ngrams)
+    overlap = matched / len(gen_ngrams) if gen_ngrams else 0.0
+
+    return {
+        "overlap": overlap,
+        "gen_ngrams": len(gen_ngrams),
+        "matched": matched,
+        "text": tokenizer.decode(_ids(gen), skip_special_tokens=True),
+    }
+
+
+def saddle_novelty_test(system, tokenizer, episode_a_tokens, episode_b_tokens,
+                         alphas: List[float], prompt_ids, n: int = 2,
+                         max_new_tokens: int = 100, temperature: float = 1.0) -> Dict:
+    """Generates from a blended saddle state and measures what fraction of
+    the newly generated n-grams (bigrams by default) appear in NEITHER
+    source episode. A high novel-bigram rate alongside coherent output is
+    evidence of genuine synthesis (a new, fused cognitive mode) rather than
+    the model just switching between two fixed episodes token-by-token."""
+    prompt_len = len(_ids(prompt_ids))
+    gen = system.generate(prompt_ids, max_new_tokens=max_new_tokens,
+                           temperature=temperature, alphas=alphas)
+    gen_ids = _ids(gen)[prompt_len:]
+
+    gen_ngrams = _ngrams(gen_ids, n)
+    source_ngrams = _ngrams(_ids(episode_a_tokens), n) | _ngrams(_ids(episode_b_tokens), n)
+    novel = sum(1 for g in gen_ngrams if g not in source_ngrams)
+    novelty = novel / len(gen_ngrams) if gen_ngrams else 0.0
+
+    return {
+        "novelty": novelty,
+        "gen_ngrams": len(gen_ngrams),
+        "novel": novel,
+        "text": tokenizer.decode(_ids(gen), skip_special_tokens=True),
+    }
+
+
+@torch.no_grad()
+def resonance_flip_test(system, tokenizer, prompt_ids, from_episode: int, to_episode: int,
+                         switch_after_tokens: int = 15, max_new_tokens: int = 20,
+                         temperature: float = 0.9) -> Dict:
+    """Generates under alphas favoring `from_episode`, switches to
+    `to_episode` mid-generation (mirroring the manual-drift demo), and
+    measures how many tokens after the switch it takes for the model's own
+    resonance signal (mean resonance per episode, from
+    EpisodicMemorySystem._resonance_features) to actually flip toward the
+    new episode -- as opposed to just following the alpha gate. A fast flip
+    indicates resonance is tracking real content shifts in the hidden
+    states, not passively mirroring whatever alpha was set."""
+    device = next(system.parameters()).device
+    num_episodes = len(system.episodes_metadata)
+    num_modes = system.num_modes
+
+    alphas_from = [0.0] * num_episodes
+    alphas_from[from_episode] = 1.0
+    alphas_to = [0.0] * num_episodes
+    alphas_to[to_episode] = 1.0
+
+    for idx in system.layer_indices:
+        system.episodic_layers[str(idx)].use_episodes = True
+
+    generated = system.generate(prompt_ids, max_new_tokens=switch_after_tokens,
+                                 temperature=temperature, alphas=alphas_from)
+
+    for idx in system.layer_indices:
+        system.episodic_layers[str(idx)].set_alphas(alphas_to)
+
+    flip_token = None
+    per_step_resonance = []
+    for step in range(max_new_tokens):
+        resonance = system._resonance_features(generated)
+        per_episode_mean = resonance.view(num_episodes, num_modes).mean(dim=-1)
+        dominant = int(torch.argmax(per_episode_mean).item())
+        per_step_resonance.append([round(v, 4) for v in per_episode_mean.tolist()])
+        if flip_token is None and dominant == to_episode:
+            flip_token = step
+
+        outputs = system.base_model(generated.unsqueeze(0).to(device))
+        logits = outputs.logits if hasattr(outputs, 'logits') else outputs[0]
+        probs = torch.softmax(logits[0, -1, :] / temperature, dim=-1)
+        next_token = torch.multinomial(probs, num_samples=1)
+        generated = torch.cat([generated, next_token], dim=0)
+
+    return {
+        "flip_token": flip_token,  # None if it never flipped within max_new_tokens
+        "per_step_resonance": per_step_resonance,
+        "text": tokenizer.decode(_ids(generated), skip_special_tokens=True),
+    }
+
+
+def run_eval_suite(system, tokenizer, episode_texts: Dict[str, str],
+                    episode_ids_by_name: Dict[str, int], prompt_ids,
+                    n_purity: int = 3, n_novelty: int = 2, max_new_tokens: int = 100) -> Dict:
+    """Runs all three tests between the first two named episodes and prints
+    a pass/fail summary against the targets: purity > 60%, novelty > 20%,
+    flip < 3 tokens. Returns the raw results for further inspection."""
+    names = list(episode_ids_by_name.keys())
+    assert len(names) >= 2, "Need at least 2 episodes for the eval suite."
+    name_a, name_b = names[0], names[1]
+    idx_a, idx_b = episode_ids_by_name[name_a], episode_ids_by_name[name_b]
+    tok_a = torch.tensor(tokenizer.encode(episode_texts[name_a]), dtype=torch.long)
+    tok_b = torch.tensor(tokenizer.encode(episode_texts[name_b]), dtype=torch.long)
+
+    num_episodes = len(system.episodes_metadata)
+    alphas_a = [0.0] * num_episodes
+    alphas_a[idx_a] = 1.0
+    alphas_b = [0.0] * num_episodes
+    alphas_b[idx_b] = 1.0
+    alphas_blend = [0.0] * num_episodes
+    alphas_blend[idx_a] = 0.5
+    alphas_blend[idx_b] = 0.5
+
+    print("\n" + "=" * 60)
+    print(f"MODE PURITY TEST ({n_purity}-grams, target >60% overlap)")
+    print("=" * 60)
+    purity_a = mode_purity_test(system, tokenizer, tok_a, alphas_a, prompt_ids,
+                                 n=n_purity, max_new_tokens=max_new_tokens)
+    print(f"  {name_a}: overlap = {purity_a['overlap']*100:.1f}% "
+          f"({purity_a['matched']}/{purity_a['gen_ngrams']} n-grams) "
+          f"-> {'PASS' if purity_a['overlap'] > 0.6 else 'FAIL'}")
+    purity_b = mode_purity_test(system, tokenizer, tok_b, alphas_b, prompt_ids,
+                                 n=n_purity, max_new_tokens=max_new_tokens)
+    print(f"  {name_b}: overlap = {purity_b['overlap']*100:.1f}% "
+          f"({purity_b['matched']}/{purity_b['gen_ngrams']} n-grams) "
+          f"-> {'PASS' if purity_b['overlap'] > 0.6 else 'FAIL'}")
+
+    print("\n" + "=" * 60)
+    print(f"SADDLE NOVELTY TEST ({n_novelty}-grams, target >20% novel)")
+    print("=" * 60)
+    novelty = saddle_novelty_test(system, tokenizer, tok_a, tok_b, alphas_blend, prompt_ids,
+                                   n=n_novelty, max_new_tokens=max_new_tokens)
+    print(f"  {name_a}+{name_b} blend: novelty = {novelty['novelty']*100:.1f}% "
+          f"({novelty['novel']}/{novelty['gen_ngrams']} n-grams) "
+          f"-> {'PASS' if novelty['novelty'] > 0.2 else 'FAIL'}")
+
+    print("\n" + "=" * 60)
+    print("RESONANCE FLIP TEST (target <3 tokens to flip)")
+    print("=" * 60)
+    flip_ab = resonance_flip_test(system, tokenizer, prompt_ids, from_episode=idx_a, to_episode=idx_b)
+    flip_str = f"{flip_ab['flip_token']} tokens" if flip_ab['flip_token'] is not None else "never flipped"
+    passed = flip_ab['flip_token'] is not None and flip_ab['flip_token'] < 3
+    print(f"  {name_a} -> {name_b}: flipped after {flip_str} -> {'PASS' if passed else 'FAIL'}")
+    flip_ba = resonance_flip_test(system, tokenizer, prompt_ids, from_episode=idx_b, to_episode=idx_a)
+    flip_str = f"{flip_ba['flip_token']} tokens" if flip_ba['flip_token'] is not None else "never flipped"
+    passed = flip_ba['flip_token'] is not None and flip_ba['flip_token'] < 3
+    print(f"  {name_b} -> {name_a}: flipped after {flip_str} -> {'PASS' if passed else 'FAIL'}")
+
+    return {
+        "purity": {name_a: purity_a, name_b: purity_b},
+        "novelty": novelty,
+        "flip": {f"{name_a}->{name_b}": flip_ab, f"{name_b}->{name_a}": flip_ba},
+    }

@@ -1,27 +1,37 @@
 """
-Episodic Memory Hallucinator — Colab Demo (v2)
-Rank 16, 80 epochs, K-means clustering, lr=1e-3
+Episodic Memory Hallucinator — Colab Demo (v3)
+Rank 16, 80 epochs, K-means clustering, lr=1e-3, eval harness, controller, sleep phase
 """
 import torch
 from transformers import GPT2LMHeadModel, GPT2Tokenizer
 import sys
 sys.path.insert(0, "/content/epidome")
 from episodic_memory import EpisodicMemorySystem
+from eval import run_eval_suite
+
+# "gpt2" (124M) or "gpt2-medium" (355M) -- the saddle should be stronger on
+# the medium model since it has richer priors for both legal and mythic
+# text. Same code either way; layer_indices below scale to the model depth.
+MODEL_NAME = "gpt2"
 
 
 def run():
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print(f"Using device: {device}")
+    print(f"Model: {MODEL_NAME}")
 
-    tokenizer = GPT2Tokenizer.from_pretrained("gpt2")
-    base_model = GPT2LMHeadModel.from_pretrained("gpt2").to(device).eval()
+    tokenizer = GPT2Tokenizer.from_pretrained(MODEL_NAME)
+    base_model = GPT2LMHeadModel.from_pretrained(MODEL_NAME).to(device).eval()
     tokenizer.pad_token = tokenizer.eos_token
 
-    hidden_dim = base_model.config.n_embd  # 768 for gpt2
+    hidden_dim = base_model.config.n_embd  # 768 for gpt2, 1024 for gpt2-medium
+    n_layer = base_model.config.n_layer    # 12 for gpt2, 24 for gpt2-medium
+    mid = n_layer // 2
+    layer_indices = [mid, mid + 1, mid + 2]  # [6,7,8] on gpt2, [12,13,14] on gpt2-medium
 
     system = EpisodicMemorySystem(
         base_model=base_model,
-        layer_indices=[6, 7, 8],
+        layer_indices=layer_indices,
         hidden_dim=hidden_dim,
         num_modes=8,
         rank=16
@@ -103,6 +113,17 @@ def run():
     gen = system.generate(gen, max_new_tokens=20, temperature=0.9, alphas=[1.0, 0.0])
     gen = system.generate(gen, max_new_tokens=25, temperature=0.9, alphas=[0.0, 1.0])
     print(tokenizer.decode(gen.cpu().tolist(), skip_special_tokens=True))
+
+    # Evaluation harness: quantitative evidence the saddle is real
+    print("\n" + "="*60)
+    print("EVALUATION HARNESS")
+    print("="*60)
+    run_eval_suite(
+        system, tokenizer,
+        episode_texts={"legal": legal_text, "myth": myth_text},
+        episode_ids_by_name={"legal": idx_legal, "myth": idx_myth},
+        prompt_ids=prompt_ids,
+    )
 
     # Saddle-seeking controller
     print("\n" + "="*60)
