@@ -155,7 +155,7 @@ class EpisodicMemorySystem(nn.Module):
 
             if hiddens.shape[0] >= len(modes):
                 # K-means clustering
-                indices = torch.randperm(hiddens.shape[0])[:len(modes)]
+                indices = torch.randperm(hiddens.shape[0], device=hiddens.device)[:len(modes)]
                 centroids = hiddens[indices].clone()
 
                 for _ in range(15):
