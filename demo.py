@@ -12,7 +12,7 @@ from eval import run_eval_suite
 # "gpt2" (124M) or "gpt2-medium" (355M) -- the saddle should be stronger on
 # the medium model since it has richer priors for both legal and mythic
 # text. Same code either way; layer_indices below scale to the model depth.
-MODEL_NAME = "gpt2"
+MODEL_NAME = "gpt2-medium"
 
 
 def run():
