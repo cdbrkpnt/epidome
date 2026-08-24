@@ -118,6 +118,26 @@ def run():
     print(f"\n  alpha trajectory (last 10 steps): {history['alphas'][-10:]}")
     print(f"  temperature trajectory (last 10 steps): {history['temperature'][-10:]}")
 
+    # Sleep phase: consolidate recurring multi-episode blends into the base
+    print("\n" + "="*60)
+    print("SLEEP PHASE (Consolidation)")
+    print("="*60)
+    sleep_prompts = [
+        "The judgment of the heart",
+        "In the court of eternal night",
+        "The defendant approached the scales",
+        "Upon the record of the divine court",
+    ]
+    system.sleep(sleep_prompts, tokenizer, num_samples=20, max_tokens=30,
+                 ppl_threshold=20.0, rank=4, crystallize_lr=0.1,
+                 prune_gamma=0.5, prune_threshold=1e-3)
+
+    print("\n--- Post-sleep base generation (no episodic gating) ---")
+    for idx in system.layer_indices:
+        system.episodic_layers[str(idx)].use_episodes = False
+    out = system.generate(prompt_ids, max_new_tokens=40, temperature=0.8)
+    print(tokenizer.decode(out.cpu().tolist(), skip_special_tokens=True))
+
 
 if __name__ == "__main__":
     run()

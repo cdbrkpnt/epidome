@@ -48,6 +48,9 @@ class EpisodicLayer(nn.Module):
         self.episodes: List[Tuple[nn.ModuleList, float]] = []
         self.use_episodes = True
         self.register_buffer('alphas', torch.tensor([1.0]))
+        # Persistent, alpha-independent correction folded in by the sleep phase's
+        # crystallization step: delta_W = U @ diag(lambda) @ U^T (see sleep_crystallize).
+        self.register_buffer('crystallized_delta', torch.zeros(hidden_dim, hidden_dim))
 
     def add_episode(self) -> int:
         """Allocates a new episode slot and returns its index."""
@@ -71,23 +74,33 @@ class EpisodicLayer(nn.Module):
         """
         if not self.episodes:
             return hidden_states.new_zeros(hidden_states.shape[0], hidden_states.shape[1], 0, 0)
-        per_episode = [
-            torch.stack([mode.compute_resonance(hidden_states) for mode in modes_list], dim=-1)
-            for modes_list, _ in self.episodes
-        ]
+        # Padded to a fixed num_modes_per_episode width per episode, since pruning
+        # (sleep_prune) can shrink -- or empty -- an episode's mode list, and
+        # downstream consumers (e.g. SaddleController) assume a fixed input size.
+        num_modes = self.num_modes_per_episode
+        per_episode = []
+        for modes_list, _ in self.episodes:
+            if modes_list:
+                res = torch.stack([mode.compute_resonance(hidden_states) for mode in modes_list], dim=-1)
+                if res.shape[-1] < num_modes:
+                    pad = hidden_states.new_zeros(*res.shape[:-1], num_modes - res.shape[-1])
+                    res = torch.cat([res, pad], dim=-1)
+            else:
+                res = hidden_states.new_zeros(hidden_states.shape[0], hidden_states.shape[1], num_modes)
+            per_episode.append(res)
         return torch.stack(per_episode, dim=-2)
 
     def forward(self, hidden_states: torch.Tensor, **kwargs) -> torch.Tensor:
         """Applies episodic modes based on resonance and current alphas.
         **kwargs is swallowed for transformer block compatibility.
         """
-        output = self.base_layer(hidden_states)
+        output = self.base_layer(hidden_states) + hidden_states @ self.crystallized_delta
         if not self.use_episodes or not self.episodes:
             return output
 
         total_delta = torch.zeros_like(hidden_states)
         for i, (modes_list, _) in enumerate(self.episodes):
-            if self.alphas[i] == 0:
+            if self.alphas[i] == 0 or not modes_list:
                 continue
             # Compute resonance for each mode: list of (batch, seq)
             resonances = torch.stack([mode.compute_resonance(hidden_states) for mode in modes_list], dim=-1)
@@ -390,15 +403,20 @@ class EpisodicMemorySystem(nn.Module):
         return generated, history
 
     def train_controller(self, prompt_ids: torch.Tensor, num_rollouts: int = 150,
-                          rollout_len: int = 12, lr: float = 5e-3, entropy_lambda: float = 0.05,
-                          ppl_momentum: float = 0.9, device: str = "cuda"):
+                          rollout_len: int = 12, lr: float = 5e-3, entropy_lambda: float = 0.4,
+                          temp_lambda: float = 0.3, ppl_momentum: float = 0.9, device: str = "cuda"):
         """REINFORCE training of the SaddleController.
 
         Each rollout samples a short generation trajectory while the controller
         stochastically picks alphas/temperature at every step. Reward is the
         negative rollout perplexity plus an entropy bonus over the chosen alpha
-        distribution, encouraging saddle points (multiple episodes engaged)
-        rather than collapsing onto a single episode.
+        distribution (encouraging saddle points -- multiple episodes engaged --
+        rather than collapsing onto a single episode) minus a penalty for
+        temperature drifting from 1.0. Without that penalty the controller can
+        cheaply minimize perplexity by collapsing temperature toward 0 (near-
+        greedy decoding), which keeps coherence high without ever needing a
+        genuine multi-episode blend -- a reward-hacking shortcut around the
+        actual saddle-seeking objective.
         """
         if self.controller is None:
             raise ValueError("Call attach_controller() first.")
@@ -414,7 +432,7 @@ class EpisodicMemorySystem(nn.Module):
             generated = prompt_ids.clone()
             alphas = torch.full((num_episodes,), 1.0 / num_episodes, device=device)
             rolling_nll = torch.tensor(2.0, device=device)
-            log_probs, entropies, nlls = [], [], []
+            log_probs, entropies, nlls, temps = [], [], [], []
 
             for _ in range(rollout_len):
                 resonance = self._resonance_features(generated)
@@ -422,6 +440,7 @@ class EpisodicMemorySystem(nn.Module):
                 new_alphas, temperature, log_prob = self.controller.act(features, stochastic=True)
                 alphas = new_alphas.detach()
                 entropies.append(-(alphas * (alphas + 1e-9).log()).sum())
+                temps.append(temperature.detach())
 
                 for idx in self.layer_indices:
                     self.episodic_layers[str(idx)].set_alphas(alphas.tolist())
@@ -441,7 +460,9 @@ class EpisodicMemorySystem(nn.Module):
 
             perplexity = torch.exp(torch.stack(nlls).mean())
             mean_entropy = torch.stack(entropies).mean()
-            reward = (-perplexity + entropy_lambda * mean_entropy).item()
+            mean_temp = torch.stack(temps).mean()
+            temp_penalty = temp_lambda * (mean_temp - 1.0) ** 2
+            reward = (-perplexity + entropy_lambda * mean_entropy - temp_penalty).item()
 
             advantage = reward - baseline
             baseline = 0.9 * baseline + 0.1 * reward
@@ -454,6 +475,179 @@ class EpisodicMemorySystem(nn.Module):
 
             if (rollout + 1) % 10 == 0:
                 print(f"  Rollout {rollout+1}/{num_rollouts} | reward={reward:.4f} "
-                      f"ppl={perplexity.item():.3f} entropy={mean_entropy.item():.3f}")
+                      f"ppl={perplexity.item():.3f} entropy={mean_entropy.item():.3f} "
+                      f"temp={mean_temp.item():.3f}")
 
         self.controller.eval()
+
+    # ------------------------------------------------------------------
+    # Sleep phase: consolidate recurring multi-episode blends into the base
+    # pathway (crystallization) and shrink the episodic modes that are now
+    # redundant with it (pruning).
+    # ------------------------------------------------------------------
+
+    def sleep_explore(self, prompts: List[str], tokenizer, num_samples: int = 20,
+                       max_tokens: int = 30, ppl_threshold: float = 20.0) -> List[Tuple[torch.Tensor, List[float]]]:
+        """Phase 1: randomly blend 2-4 episodes at high temperature, generate
+        synthetic sequences, and keep the ones that stay coherent (low
+        perplexity) despite the multi-episode blend -- candidate evidence of
+        a genuine 'proto-mode' shared across episodes."""
+        device = next(self.parameters()).device
+        num_episodes = len(self.episodes_metadata)
+        for idx in self.layer_indices:
+            self.episodic_layers[str(idx)].use_episodes = True
+
+        proto = []
+        for _ in range(num_samples):
+            k = min(num_episodes, int(torch.randint(2, 5, (1,)).item()))
+            chosen = torch.randperm(num_episodes)[:k].tolist()
+            weights = torch.rand(k)
+            weights = (weights / weights.sum()).tolist()
+            alphas = [0.0] * num_episodes
+            for c, w in zip(chosen, weights):
+                alphas[c] = w
+            temperature = 1.5 + torch.rand(1).item() * 0.5  # [1.5, 2.0)
+
+            prompt_text = prompts[int(torch.randint(0, len(prompts), (1,)).item())]
+            prompt_ids = torch.tensor(tokenizer.encode(prompt_text), dtype=torch.long)
+
+            with torch.no_grad():
+                out = self.generate(prompt_ids, max_new_tokens=max_tokens,
+                                     temperature=temperature, alphas=alphas)
+                outputs = self.base_model(out.unsqueeze(0).to(device))
+                logits = outputs.logits if hasattr(outputs, 'logits') else outputs[0]
+                log_probs = F.log_softmax(logits[0, :-1], dim=-1)
+                targets = out[1:].to(device)
+                nll = -log_probs.gather(1, targets.unsqueeze(1)).mean()
+                perplexity = torch.exp(nll).item()
+
+            if perplexity < ppl_threshold:
+                proto.append((out.detach(), alphas))
+
+        return proto
+
+    def sleep_crystallize(self, proto_sequences: List[Tuple[torch.Tensor, List[float]]],
+                           layer_idx: int, rank: int = 4, lr: float = 0.1) -> bool:
+        """Phase 2: pool the pre-MLP hidden states from proto-sequences and
+        fit a rank-constrained correction delta_W = U @ diag(lambda) @ U^T,
+        where U is the PCA basis of the pooled hidden states (top-`rank` left
+        singular vectors of the centered data) and lambda is fit by least
+        squares so that h @ delta_W approximates the episodic delta those
+        states actually produced. The fit uses raw (uncentered) projections
+        for lambda, since delta_W is applied to raw hidden states at
+        inference; centering is used only to find the PCA directions
+        themselves, per the standard PCA convention.
+
+        The correction is folded into EpisodicLayer.crystallized_delta -- a
+        persistent, alpha-independent addition to the base pathway -- rather
+        than overwritten into base_layer's own weights, since GPT-2's MLP
+        expands to 4x hidden_dim before projecting back down (neither weight
+        matrix is hidden_dim x hidden_dim, so delta_W has no consistent shape
+        to add into directly).
+        """
+        if not proto_sequences:
+            return False
+        device = next(self.parameters()).device
+        layer = self.episodic_layers[str(layer_idx)]
+        orig_alphas = layer.alphas.clone()
+
+        captured = []
+
+        def hook(module, inp, out):
+            h = inp[0].detach()[0]
+            with torch.no_grad():
+                base_out = module.base_layer(inp[0]).detach()[0]
+            full_out = out.detach()[0]
+            captured.append((h, full_out - base_out))
+
+        handle = layer.register_forward_hook(hook)
+        try:
+            with torch.no_grad():
+                for seq, alphas in proto_sequences:
+                    layer.set_alphas(alphas)
+                    _ = self.base_model(seq.unsqueeze(0).to(device))
+        finally:
+            handle.remove()
+            layer.alphas = orig_alphas
+
+        if not captured:
+            return False
+
+        X = torch.cat([c[0] for c in captured], dim=0)       # (N, hidden_dim)
+        deltas = torch.cat([c[1] for c in captured], dim=0)  # (N, hidden_dim) -- actual episodic contribution
+        if X.shape[0] < rank:
+            return False
+
+        mean_h = X.mean(dim=0, keepdim=True)
+        centered = X - mean_h
+        U, _, _ = torch.linalg.svd(centered.T, full_matrices=False)
+        subspace = U[:, :rank]  # (hidden_dim, rank) PCA basis
+
+        h_proj = X @ subspace       # raw projections -- matches inference-time usage
+        t_proj = deltas @ subspace
+        denom = (h_proj ** 2).sum(dim=0).clamp_min(1e-6)
+        lam = (h_proj * t_proj).sum(dim=0) / denom  # least-squares fit, per subspace axis
+
+        delta_W = subspace @ torch.diag(lam) @ subspace.T  # (hidden_dim, hidden_dim)
+
+        with torch.no_grad():
+            layer.crystallized_delta += lr * delta_W
+
+        return True
+
+    def _crystallized_subspace(self, layer: "EpisodicLayer", rank: int = 4) -> Optional[torch.Tensor]:
+        """Recovers the top-`rank` eigen-directions of the layer's
+        crystallized_delta (symmetric by construction, since it's a sum of
+        U @ diag(lambda) @ U^T terms), used by pruning to orthogonalize
+        episodic modes against whatever the base has now absorbed."""
+        delta = layer.crystallized_delta.detach()
+        if torch.count_nonzero(delta) == 0:
+            return None
+        eigvals, eigvecs = torch.linalg.eigh(delta)
+        order = torch.argsort(eigvals.abs(), descending=True)[:rank]
+        return eigvecs[:, order]
+
+    def sleep_prune(self, layer_idx: int, rank: int = 4, gamma: float = 0.5,
+                     prune_threshold: float = 1e-3):
+        """Phase 3: orthogonalize each episodic mode's lora_A against the
+        newly crystallized subspace (so it stops re-representing what the
+        base now handles directly), shrink surviving modes by `gamma`, and
+        drop any episode's mode whose contribution has decayed near zero."""
+        layer = self.episodic_layers[str(layer_idx)]
+        subspace = self._crystallized_subspace(layer, rank=rank)
+
+        for episode_idx, (modes, alpha) in enumerate(layer.episodes):
+            kept = []
+            for mode in modes:
+                with torch.no_grad():
+                    if subspace is not None:
+                        mode.lora_A -= subspace @ (subspace.T @ mode.lora_A)
+                    mode.lora_A *= gamma
+                    mode.lora_B *= gamma
+                strength = (mode.lora_A.norm() * mode.lora_B.norm()).item()
+                if strength > prune_threshold:
+                    kept.append(mode)
+            layer.episodes[episode_idx] = (nn.ModuleList(kept), alpha)
+
+    def sleep(self, prompts: List[str], tokenizer, num_samples: int = 20, max_tokens: int = 30,
+              ppl_threshold: float = 20.0, rank: int = 4, crystallize_lr: float = 0.1,
+              prune_gamma: float = 0.5, prune_threshold: float = 1e-3):
+        """Runs the full explore -> crystallize -> prune consolidation cycle."""
+        print("[SLEEP] Phase 1: Exploration...")
+        proto = self.sleep_explore(prompts, tokenizer, num_samples=num_samples,
+                                    max_tokens=max_tokens, ppl_threshold=ppl_threshold)
+        print(f"  Found {len(proto)} coherent proto-sequences")
+        if len(proto) < 3:
+            print("  Not enough proto-sequences. Skipping crystallization.")
+            return
+
+        print("[SLEEP] Phase 2: Crystallization...")
+        for idx in self.layer_indices:
+            ok = self.sleep_crystallize(proto, idx, rank=rank, lr=crystallize_lr)
+            print(f"  Layer {idx}: {'crystallized new base attractor' if ok else 'failed to crystallize'}")
+
+        print("[SLEEP] Phase 3: Pruning...")
+        for idx in self.layer_indices:
+            self.sleep_prune(idx, rank=rank, gamma=prune_gamma, prune_threshold=prune_threshold)
+            print(f"  Layer {idx}: episodic modes orthogonalized, shrunk by {prune_gamma}, pruned near-zero")
+        print("[SLEEP] Complete.")
