@@ -8,7 +8,7 @@ warnings.filterwarnings("ignore")
 
 class EpisodicMode(nn.Module):
     """One processing mode: low-rank weight delta + resonance key."""
-    def __init__(self, hidden_dim: int, rank: int = 4):
+    def __init__(self, hidden_dim: int, rank: int = 16):
         super().__init__()
         self.hidden_dim = hidden_dim
         self.rank = rank
@@ -36,9 +36,9 @@ class EpisodicMode(nn.Module):
 
 class EpisodicLayer(nn.Module):
     """Wraps a base transformer MLP. Adds resonance-gated episodic deltas."""
-    def __init__(self, base_layer: nn.Module, hidden_dim: int, num_modes: int = 8, rank: int = 4):
+    def __init__(self, base_layer: nn.Module, hidden_dim: int, num_modes: int = 8, rank: int = 16):
         super().__init__()
-        self.base_layer = base_layer
+        self.base_layer = base_layer      # Original MLP (frozen)
         self.hidden_dim = hidden_dim
         self.num_modes_per_episode = num_modes
         self.rank = rank
@@ -57,13 +57,15 @@ class EpisodicLayer(nn.Module):
         return len(self.episodes) - 1
 
     def set_alphas(self, alphas: List[float]):
-        """Sets blending coefficients for each episode."""
+        """Sets the blending coefficients for each episode."""
         if len(alphas) != len(self.episodes):
             raise ValueError(f"Expected {len(self.episodes)} alphas, got {len(alphas)}")
         self.alphas = torch.tensor(alphas, dtype=torch.float32).to(self.alphas.device)
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        """Applies episodic modes based on resonance and current alphas."""
+    def forward(self, hidden_states: torch.Tensor, **kwargs) -> torch.Tensor:
+        """Applies episodic modes based on resonance and current alphas.
+        **kwargs is swallowed for transformer block compatibility.
+        """
         output = self.base_layer(hidden_states)
         if not self.use_episodes or not self.episodes:
             return output
@@ -72,7 +74,7 @@ class EpisodicLayer(nn.Module):
         for i, (modes_list, _) in enumerate(self.episodes):
             if self.alphas[i] == 0:
                 continue
-            # Compute resonance and delta for each mode
+            # Compute resonance for each mode: list of (batch, seq)
             resonances = torch.stack([mode.compute_resonance(hidden_states) for mode in modes_list], dim=-1)
             # (batch, seq, num_modes)
             mode_weights = F.softmax(resonances, dim=-1).unsqueeze(-1)
@@ -88,7 +90,7 @@ class EpisodicLayer(nn.Module):
 
 class EpisodicMemorySystem(nn.Module):
     def __init__(self, base_model: nn.Module, layer_indices: List[int],
-                 hidden_dim: int, num_modes: int = 8, rank: int = 4):
+                 hidden_dim: int, num_modes: int = 8, rank: int = 16):
         super().__init__()
         self.base_model = base_model
         self.layer_indices = layer_indices
@@ -144,28 +146,48 @@ class EpisodicMemorySystem(nn.Module):
         for h in hooks:
             h.remove()
 
-        # Set resonance keys for each mode
+        # Set resonance keys for each mode using K-MEANS CLUSTERING
         for idx in self.layer_indices:
             layer = self.episodic_layers[str(idx)]
             # Concatenate across batch: (batch, seq, hidden) -> (seq, hidden)
             hiddens = torch.cat(hidden_traces[str(idx)], dim=1).squeeze(0)
             modes, _ = layer.episodes[episode_idx]
-            # Simple chunking (k-means can be unstable with few tokens)
-            chunk_size = max(1, hiddens.shape[0] // len(modes))
-            for m_idx, mode in enumerate(modes):
-                start = m_idx * chunk_size
-                end = (m_idx + 1) * chunk_size if m_idx < len(modes) - 1 else hiddens.shape[0]
-                if start < hiddens.shape[0]:
-                    mode.set_resonance_key(hiddens[start:end])
+
+            if hiddens.shape[0] >= len(modes):
+                # K-means clustering
+                indices = torch.randperm(hiddens.shape[0])[:len(modes)]
+                centroids = hiddens[indices].clone()
+
+                for _ in range(15):
+                    distances = torch.cdist(hiddens, centroids)  # (seq, num_modes)
+                    labels = distances.argmin(dim=1)  # (seq,)
+                    for k in range(len(modes)):
+                        mask = labels == k
+                        if mask.sum() > 0:
+                            centroids[k] = hiddens[mask].mean(dim=0)
+
+                for k, mode in enumerate(modes):
+                    mask = labels == k
+                    if mask.sum() > 0:
+                        mode.set_resonance_key(hiddens[mask])
+            else:
+                # Fallback: equal chunks if too few tokens
+                chunk_size = max(1, hiddens.shape[0] // len(modes))
+                for m_idx, mode in enumerate(modes):
+                    start = m_idx * chunk_size
+                    end = (m_idx + 1) * chunk_size if m_idx < len(modes) - 1 else hiddens.shape[0]
+                    if start < hiddens.shape[0]:
+                        mode.set_resonance_key(hiddens[start:end])
 
         self.episodes_metadata.append({'idx': episode_idx, 'name': name})
         return episode_idx
 
     def train_episode(self, episode_tokens: torch.Tensor, episode_idx: int,
-                      num_epochs: int = 40, lr: float = 5e-4, device: str = "cuda"):
+                      num_epochs: int = 80, lr: float = 1e-3, device: str = "cuda"):
         """Fine-tunes LoRA weights for a specific episode."""
         episode_tokens = episode_tokens.to(device)
 
+        # Collect trainable LoRA params for this episode only
         trainable = []
         for idx in self.layer_indices:
             layer = self.episodic_layers[str(idx)]

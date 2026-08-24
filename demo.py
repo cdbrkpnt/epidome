@@ -1,6 +1,6 @@
 """
-Episodic Memory Hallucinator — Colab Demo
-Fixed version with proper device handling and hook-based encoding.
+Episodic Memory Hallucinator — Colab Demo (v2)
+Rank 16, 80 epochs, K-means clustering, lr=1e-3
 """
 import torch
 from transformers import GPT2LMHeadModel, GPT2Tokenizer
@@ -17,14 +17,14 @@ def run():
     base_model = GPT2LMHeadModel.from_pretrained("gpt2").to(device).eval()
     tokenizer.pad_token = tokenizer.eos_token
 
-    hidden_dim = base_model.config.n_embd  # 768
+    hidden_dim = base_model.config.n_embd  # 768 for gpt2
 
     system = EpisodicMemorySystem(
         base_model=base_model,
         layer_indices=[6, 7, 8],
         hidden_dim=hidden_dim,
         num_modes=8,
-        rank=4
+        rank=16
     ).to(device)
 
     # Episode A: Legal prose
@@ -59,9 +59,9 @@ def run():
     # Train
     print("\n[2] Training episodic LoRA modes...")
     print("  Training legal...")
-    system.train_episode(tok_legal, idx_legal, num_epochs=40, lr=5e-4, device=device)
+    system.train_episode(tok_legal, idx_legal, num_epochs=80, lr=1e-3, device=device)
     print("  Training myth...")
-    system.train_episode(tok_myth, idx_myth, num_epochs=40, lr=5e-4, device=device)
+    system.train_episode(tok_myth, idx_myth, num_epochs=80, lr=1e-3, device=device)
 
     # Generation helper
     prompt = "The judgment of the heart"
