@@ -406,12 +406,17 @@ def demo_hierarchical():
     base_model = GPT2LMHeadModel.from_pretrained(MODEL_NAME).to(device).eval()
     tokenizer.pad_token = tokenizer.eos_token
 
+    hidden_dim = base_model.config.n_embd
+    n_layer = base_model.config.n_layer
+    mid = n_layer // 2
+    layer_indices = [mid, mid + 1, mid + 2]
+
     hier_system = HierarchicalEpisodicSystem(
         base_model=base_model,
-        layer_indices=EPISODIC_LAYERS,
-        hidden_dim=base_model.config.n_embd,
-        num_modes=NUM_MODES,
-        rank=LORA_RANK
+        layer_indices=layer_indices,
+        hidden_dim=hidden_dim,
+        num_modes=8,
+        rank=16
     ).to(device)
 
     trial = hier_system.create_episode("The Trial")
