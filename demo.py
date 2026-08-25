@@ -1,11 +1,16 @@
 """
-Episodic Memory Hallucinator — Colab Demo (v3)
+Episodic Memory Hallucinator — Demo (v3)
 Rank 16, 80 epochs, K-means clustering, lr=1e-3, eval harness, controller, sleep phase
+Works on Colab, Kaggle, or any environment -- paths below are derived from
+this file's own location rather than hardcoded to /content (Colab-only).
 """
+import os
 import torch
 from transformers import GPT2LMHeadModel, GPT2Tokenizer
 import sys
-sys.path.insert(0, "/content/epidome")
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, BASE_DIR)
 from episodic_memory import EpisodicMemorySystem
 from eval import run_eval_suite, _ngrams
 from journal import Journal, compute_generation_metrics
@@ -100,7 +105,7 @@ def run():
     tok_gita = torch.tensor(tokenizer.encode(gita_text), dtype=torch.long)
 
     episode_names = ["legal", "myth", "drama", "gita"]
-    journal = Journal("/content/epidome/journal.db")
+    journal = Journal(os.path.join(BASE_DIR, "journal.db"))
 
     # Encode
     print("\n[1] Encoding episodes...")
@@ -327,7 +332,7 @@ def run():
     sleep_history = journal.query_sleep_improvement("legal")
     print(f"  Sleep cycles (legal): {[(round(r['pre_perplexity'],2), round(r['post_perplexity'],2)) for r in sleep_history]}")
     try:
-        map_path = journal.plot_cognitive_map("/content/epidome/cognitive_map.png")
+        map_path = journal.plot_cognitive_map(os.path.join(BASE_DIR, "cognitive_map.png"))
         print(f"  Cognitive map saved to: {map_path}")
     except ValueError as e:
         print(f"  Cognitive map skipped: {e}")
@@ -342,7 +347,7 @@ def run():
     exp_result = run_experiment(
         system, tokenizer, episode_texts={"legal": legal_text, "myth": myth_text},
         prompt_ids=prompt_ids, alphas_blend=blend_legal_myth, num_samples=5, max_new_tokens=60,
-        csv_path="/content/epidome/phenomenological_experiment.csv",
+        csv_path=os.path.join(BASE_DIR, "phenomenological_experiment.csv"),
     )
     print(f"  Wrote {len(exp_result['rows'])} rows to {exp_result['csv_path']} "
           f"(fill in the *_rating columns yourself for a real human-eval comparison)")
