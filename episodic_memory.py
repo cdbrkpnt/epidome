@@ -19,15 +19,23 @@ class EpisodicMode(nn.Module):
 
     def set_resonance_key(self, hidden_states: torch.Tensor):
         """hidden_states: (seq_len, hidden_dim)"""
-        self.resonance_key = hidden_states.mean(dim=0).detach().to(self.lora_A.device)
+        self.resonance_key = hidden_states.mean(dim=0).detach().to(self.lora_A.device, dtype=self.lora_A.dtype)
         self.key_norm = self.resonance_key.norm().clamp_min(1e-6)
 
     def compute_delta(self, h: torch.Tensor) -> torch.Tensor:
-        """h: (batch, seq, hidden_dim) -> delta: (batch, seq, hidden_dim)"""
+        """h: (batch, seq, hidden_dim) -> delta: (batch, seq, hidden_dim)
+
+        Cast to the mode's own (float32) dtype so this works regardless of
+        the base model's dtype (e.g. a 7B model loaded in float16) -- LoRA
+        params stay float32 for training stability independent of the base
+        model's precision.
+        """
+        h = h.to(self.lora_A.dtype)
         return h @ self.lora_A.to(h.device) @ self.lora_B.to(h.device)
 
     def compute_resonance(self, h: torch.Tensor, temperature: float = 1.0) -> torch.Tensor:
         """h: (batch, seq, hidden_dim) -> scores: (batch, seq)"""
+        h = h.to(self.resonance_key.dtype)
         h_norm = h.norm(dim=-1, keepdim=True).clamp_min(1e-6)
         key_normed = self.resonance_key.to(h.device) / self.key_norm.to(h.device)
         cosine_sim = (h / h_norm) @ key_normed
@@ -93,27 +101,34 @@ class EpisodicLayer(nn.Module):
     def forward(self, hidden_states: torch.Tensor, **kwargs) -> torch.Tensor:
         """Applies episodic modes based on resonance and current alphas.
         **kwargs is swallowed for transformer block compatibility.
+
+        All episodic math (crystallized_delta, LoRA deltas) runs in
+        crystallized_delta's (float32) dtype regardless of the base model's
+        dtype -- e.g. a 7B model loaded in float16 -- and is cast back to
+        hidden_states' dtype before being added to the base output.
         """
-        output = self.base_layer(hidden_states) + hidden_states @ self.crystallized_delta
+        calc_dtype = self.crystallized_delta.dtype
+        h_calc = hidden_states.to(calc_dtype)
+        output = self.base_layer(hidden_states) + (h_calc @ self.crystallized_delta).to(hidden_states.dtype)
         if not self.use_episodes or not self.episodes:
             return output
 
-        total_delta = torch.zeros_like(hidden_states)
+        total_delta = torch.zeros_like(h_calc)
         for i, (modes_list, _) in enumerate(self.episodes):
             if self.alphas[i] == 0 or not modes_list:
                 continue
             # Compute resonance for each mode: list of (batch, seq)
-            resonances = torch.stack([mode.compute_resonance(hidden_states) for mode in modes_list], dim=-1)
+            resonances = torch.stack([mode.compute_resonance(h_calc) for mode in modes_list], dim=-1)
             # (batch, seq, num_modes)
             mode_weights = F.softmax(resonances, dim=-1).unsqueeze(-1)
             # (batch, seq, num_modes, 1)
-            deltas = torch.stack([mode.compute_delta(hidden_states) for mode in modes_list], dim=-2)
+            deltas = torch.stack([mode.compute_delta(h_calc) for mode in modes_list], dim=-2)
             # (batch, seq, num_modes, hidden_dim)
             episode_delta = (mode_weights * deltas).sum(dim=-2)
             # (batch, seq, hidden_dim)
             total_delta += self.alphas[i] * episode_delta
 
-        return output + total_delta
+        return output + total_delta.to(hidden_states.dtype)
 
 
 class SaddleController(nn.Module):
@@ -291,7 +306,9 @@ class EpisodicMemorySystem(nn.Module):
 
         def make_hook(idx):
             def hook(module, inp, out):
-                h = inp[0].detach().clone()
+                # Cast to float32: k-means (cdist) below wants full precision
+                # regardless of the base model's dtype (e.g. float16 for 7B).
+                h = inp[0].detach().clone().float()
                 hidden_traces[str(idx)].append(h)
             return hook
 
@@ -769,8 +786,11 @@ class EpisodicMemorySystem(nn.Module):
         if not captured:
             return False
 
-        X = torch.cat([c[0] for c in captured], dim=0)       # (N, hidden_dim)
-        deltas = torch.cat([c[1] for c in captured], dim=0)  # (N, hidden_dim) -- actual episodic contribution
+        # float32: torch.linalg.svd doesn't support float16, and this needs
+        # to match crystallized_delta's dtype regardless of the base
+        # model's own dtype (e.g. float16 for a 7B model).
+        X = torch.cat([c[0] for c in captured], dim=0).float()       # (N, hidden_dim)
+        deltas = torch.cat([c[1] for c in captured], dim=0).float()  # (N, hidden_dim) -- actual episodic contribution
         if X.shape[0] < rank:
             return False
 
