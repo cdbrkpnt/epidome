@@ -17,6 +17,7 @@ from journal import Journal, compute_generation_metrics
 from meta import MetaCognitionLayer
 from auto_inject import AutoEpisodeInjector
 from experiment import run_experiment, summarize_and_test, print_report
+from hierarchical import HierarchicalEpisodicSystem, EpisodicScene
 
 # "gpt2" (124M), "gpt2-medium" (355M), or "gpt2-large" (774M) -- all share
 # the same GPT2LMHeadModel architecture (transformer.h[i].mlp), so no code
@@ -392,5 +393,73 @@ def run():
     print(f"\n{injector.summary()}")
 
 
+
+
+def demo_hierarchical():
+    """Demonstrate hierarchical episodic memory (scenes within episodes)."""
+    print("\n" + "="*60)
+    print("MODE: HIERARCHICAL EPISODIC MEMORY")
+    print("="*60)
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    tokenizer = GPT2Tokenizer.from_pretrained(MODEL_NAME)
+    base_model = GPT2LMHeadModel.from_pretrained(MODEL_NAME).to(device).eval()
+    tokenizer.pad_token = tokenizer.eos_token
+
+    hier_system = HierarchicalEpisodicSystem(
+        base_model=base_model,
+        layer_indices=EPISODIC_LAYERS,
+        hidden_dim=base_model.config.n_embd,
+        num_modes=NUM_MODES,
+        rank=LORA_RANK
+    ).to(device)
+
+    trial = hier_system.create_episode("The Trial")
+
+    opening = (
+        "Your Honor, the defendant stands accused not of a crime against the state, "
+        "but of a crime against the natural order. The evidence will show that on the night "
+        "in question, the defendant did knowingly and willfully disrupt the balance of dharma."
+    )
+    trial.add_scene("opening_statement", tokenizer.encode(opening))
+
+    cross = (
+        "Isn't it true, sir, that you were present at the river when the scales were weighed? "
+        "And isn't it true that you saw the heart rise, and said nothing? "
+        "You watched a soul be devoured, and you remained silent. That is your crime."
+    )
+    trial.add_scene("cross_examination", tokenizer.encode(cross))
+
+    verdict = (
+        "The Court finds that the defendant's silence was not mere inaction. "
+        "It was complicity. The sentence is not death. The sentence is memory. "
+        "You will remember this verdict every time you pass a river. Every time you see scales. "
+        "Every time you weigh your own heart against the feather of truth."
+    )
+    trial.add_scene("verdict", tokenizer.encode(verdict))
+
+    print("\nTraining trial scenes...")
+    for scene_name, scene_idx in trial.scenes.items():
+        print(f"  Training scene: {scene_name}")
+        tokens = torch.tensor(scene_idx, dtype=torch.long)
+        hier_system.train_scene(trial.name, scene_name, tokens, num_epochs=40, lr=1e-3, device=device)
+
+    prompt = "The verdict of the river"
+    prompt_ids = torch.tensor(tokenizer.encode(prompt), dtype=torch.long)
+
+    print("\n--- PURE: Opening Statement ---")
+    out = hier_system.generate(prompt_ids, max_new_tokens=30, temperature=0.8,
+                               episode_name="The Trial", scene_alphas={"opening_statement": 1.0})
+    print(tokenizer.decode(out.cpu().tolist(), skip_special_tokens=True))
+
+    print("\n--- SADDLE: Opening + Verdict ---")
+    out = hier_system.generate(prompt_ids, max_new_tokens=30, temperature=1.1,
+                               episode_name="The Trial", 
+                               scene_alphas={"opening_statement": 0.5, "verdict": 0.5})
+    print(tokenizer.decode(out.cpu().tolist(), skip_special_tokens=True))
+
+    print("\n[Hierarchical demo complete]")
+
 if __name__ == "__main__":
     run()
+    demo_hierarchical()
