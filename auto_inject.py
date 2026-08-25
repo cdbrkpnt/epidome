@@ -55,7 +55,8 @@ class AutoEpisodeInjector:
     def __init__(self, system, tokenizer, device: str = "cuda",
                  novelty_threshold: float = 0.05, refine_threshold: float = 0.15,
                  min_tokens: int = 8, encode_num_epochs: int = 60, encode_lr: float = 1e-3,
-                 refine_num_epochs: int = 15, refine_lr: float = 5e-4):
+                 refine_num_epochs: int = 15, refine_lr: float = 5e-4,
+                 neutral_reference_text: str = "The nature of things, considered in general terms."):
         self.system = system
         self.tokenizer = tokenizer
         self.device = device
@@ -66,11 +67,21 @@ class AutoEpisodeInjector:
         self.encode_lr = encode_lr
         self.refine_num_epochs = refine_num_epochs
         self.refine_lr = refine_lr
+        # A FIXED, content-agnostic reference text for baseline calibration.
+        # Must NOT be derived from the incoming context being classified --
+        # that was a real bug in an earlier version (neutral_reference
+        # defaulted to context_text itself, so the baseline was always
+        # measured on the very text being judged, collapsing every
+        # calibrated score to ~0 and making every observation register as
+        # "novel" regardless of actual content -- confirmed on gpt2-large,
+        # where both a near-duplicate-of-legal and a genuinely novel text
+        # both scored nearest_score=0.0 and were both "created" instead of
+        # one being correctly "refined").
+        self.neutral_reference_ids = torch.tensor(tokenizer.encode(neutral_reference_text), dtype=torch.long)
 
         self.episode_names: List[str] = []
         self.episode_idx: Dict[str, int] = {}
         self.episode_texts: Dict[str, str] = {}
-        self._baseline_prompt_ids: Optional[torch.Tensor] = None
         self._baseline: Optional[torch.Tensor] = None
         self.log: List[Dict] = []
 
@@ -109,20 +120,18 @@ class AutoEpisodeInjector:
         stacked = torch.stack(list(captured.values()), dim=0)
         return stacked.mean(dim=0).mean(dim=-1)  # (num_episodes,)
 
-    def _ensure_baseline(self, prompt_ids: torch.Tensor):
-        if self._baseline is None or self._baseline_prompt_ids is None or \
-                not torch.equal(self._baseline_prompt_ids, prompt_ids):
-            if self.episode_names:
-                self._baseline = self.system.compute_resonance_baseline(prompt_ids)
-                self._baseline_prompt_ids = prompt_ids
+    def _ensure_baseline(self):
+        """Recomputes the baseline (on the FIXED neutral reference text,
+        never on the context being classified) only when stale -- i.e. the
+        first call, or after the episode set has changed."""
+        if self._baseline is None and self.episode_names:
+            self._baseline = self.system.compute_resonance_baseline(self.neutral_reference_ids)
 
-    def observe(self, context_text: str, neutral_reference: Optional[str] = None) -> Dict:
+    def observe(self, context_text: str) -> Dict:
         """Processes one incoming piece of context: decides new-episode vs.
         refine-existing vs. skip (too short / too similar to skip
         refining), acts on that decision, and returns a log entry describing
         what happened."""
-        neutral_reference = neutral_reference or context_text
-        ref_ids = torch.tensor(self.tokenizer.encode(neutral_reference), dtype=torch.long)
         context_ids = torch.tensor(self.tokenizer.encode(context_text), dtype=torch.long)
 
         if context_ids.numel() < self.min_tokens:
@@ -136,7 +145,7 @@ class AutoEpisodeInjector:
             self.log.append(entry)
             return entry
 
-        self._ensure_baseline(ref_ids)
+        self._ensure_baseline()
         raw_resonance = self._resonance_against_all(context_ids)
         calibrated = raw_resonance - self._baseline
         best_idx = int(torch.argmax(calibrated).item())
