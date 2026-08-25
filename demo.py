@@ -411,56 +411,52 @@ def demo_hierarchical():
     mid = n_layer // 2
     layer_indices = [mid, mid + 1, mid + 2]
 
-    hier_system = HierarchicalEpisodicSystem(
+    system = EpisodicMemorySystem(
         base_model=base_model,
         layer_indices=layer_indices,
         hidden_dim=hidden_dim,
         num_modes=8,
         rank=16
     ).to(device)
-
-    trial = hier_system.create_episode("The Trial")
+    hier_system = HierarchicalEpisodicSystem(system)
 
     opening = (
         "Your Honor, the defendant stands accused not of a crime against the state, "
         "but of a crime against the natural order. The evidence will show that on the night "
         "in question, the defendant did knowingly and willfully disrupt the balance of dharma."
     )
-    trial.add_scene("opening_statement", tokenizer.encode(opening))
-
     cross = (
         "Isn't it true, sir, that you were present at the river when the scales were weighed? "
         "And isn't it true that you saw the heart rise, and said nothing? "
         "You watched a soul be devoured, and you remained silent. That is your crime."
     )
-    trial.add_scene("cross_examination", tokenizer.encode(cross))
-
     verdict = (
         "The Court finds that the defendant's silence was not mere inaction. "
         "It was complicity. The sentence is not death. The sentence is memory. "
         "You will remember this verdict every time you pass a river. Every time you see scales. "
         "Every time you weigh your own heart against the feather of truth."
     )
-    trial.add_scene("verdict", tokenizer.encode(verdict))
 
     print("\nTraining trial scenes...")
-    for scene_name, scene_idx in trial.scenes.items():
-        print(f"  Training scene: {scene_name}")
-        tokens = torch.tensor(scene_idx, dtype=torch.long)
-        hier_system.train_scene(trial.name, scene_name, tokens, num_epochs=40, lr=1e-3, device=device)
+    hier_system.add_hierarchical_episode(
+        "trial",
+        {"opening_statement": opening, "cross_examination": cross, "verdict": verdict},
+        tokenizer, num_epochs=40, lr=1e-3, device=device,
+    )
 
     prompt = "The verdict of the river"
     prompt_ids = torch.tensor(tokenizer.encode(prompt), dtype=torch.long)
 
     print("\n--- PURE: Opening Statement ---")
     out = hier_system.generate(prompt_ids, max_new_tokens=30, temperature=0.8,
-                               episode_name="The Trial", scene_alphas={"opening_statement": 1.0})
+                                episode_alphas={"trial": 1.0},
+                                scene_alphas={"trial": {"opening_statement": 1.0}})
     print(tokenizer.decode(out.cpu().tolist(), skip_special_tokens=True))
 
     print("\n--- SADDLE: Opening + Verdict ---")
     out = hier_system.generate(prompt_ids, max_new_tokens=30, temperature=1.1,
-                               episode_name="The Trial", 
-                               scene_alphas={"opening_statement": 0.5, "verdict": 0.5})
+                                episode_alphas={"trial": 1.0},
+                                scene_alphas={"trial": {"opening_statement": 0.5, "verdict": 0.5}})
     print(tokenizer.decode(out.cpu().tolist(), skip_special_tokens=True))
 
     print("\n[Hierarchical demo complete]")
