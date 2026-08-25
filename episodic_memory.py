@@ -206,6 +206,47 @@ class SaddleController(nn.Module):
         return alphas, temperature, total_log_prob, saddle_intent
 
 
+def get_decoder_layers(base_model: nn.Module) -> nn.ModuleList:
+    """Locates the list of transformer decoder blocks across common HF
+    causal-LM architectures: GPT-2 style (`transformer.h`) and the
+    Llama/Mistral/Qwen/etc. style shared by most 7B-class models
+    (`model.layers`)."""
+    if hasattr(base_model, "transformer") and hasattr(base_model.transformer, "h"):
+        return base_model.transformer.h
+    if hasattr(base_model, "model") and hasattr(base_model.model, "layers"):
+        return base_model.model.layers
+    raise ValueError(
+        f"Don't know how to locate decoder layers on {type(base_model).__name__}; "
+        "add a case to get_decoder_layers for this architecture."
+    )
+
+
+def load_base_model(model_name: str, device: Optional[str] = None,
+                     dtype: Optional[torch.dtype] = None):
+    """Loads a tokenizer + causal LM generically (GPT-2 family or a
+    7B-class Llama/Mistral/Qwen/etc. checkpoint) and returns
+    (tokenizer, base_model, hidden_dim, n_layer).
+
+    dtype defaults to float16 on CUDA (a 7B model in float32 needs ~28GB
+    just to load) and float32 on CPU.
+    """
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+    device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+    dtype = dtype or (torch.float16 if device == "cuda" else torch.float32)
+
+    tokenizer = AutoTokenizer.from_pretrained(model_name)
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+
+    base_model = AutoModelForCausalLM.from_pretrained(model_name, torch_dtype=dtype)
+    base_model = base_model.to(device).eval()
+
+    config = base_model.config
+    hidden_dim = getattr(config, "hidden_size", None) or getattr(config, "n_embd")
+    n_layer = getattr(config, "num_hidden_layers", None) or getattr(config, "n_layer")
+    return tokenizer, base_model, hidden_dim, n_layer
+
+
 class EpisodicMemorySystem(nn.Module):
     def __init__(self, base_model: nn.Module, layer_indices: List[int],
                  hidden_dim: int, num_modes: int = 8, rank: int = 16):
@@ -221,11 +262,12 @@ class EpisodicMemorySystem(nn.Module):
         self._attach_episodic_layers()
 
     def _attach_episodic_layers(self):
+        layers = get_decoder_layers(self.base_model)
         for idx in self.layer_indices:
-            base_mlp = self.base_model.transformer.h[idx].mlp
+            base_mlp = layers[idx].mlp
             episodic_layer = EpisodicLayer(base_mlp, self.hidden_dim, self.num_modes, self.rank)
             self.episodic_layers[str(idx)] = episodic_layer
-            self.base_model.transformer.h[idx].mlp = episodic_layer
+            layers[idx].mlp = episodic_layer
         # Freeze base, unfreeze episodic
         for param in self.base_model.parameters():
             param.requires_grad = False

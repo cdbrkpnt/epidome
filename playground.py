@@ -20,7 +20,10 @@ defines them as locals inside run() rather than module-level exports.
 import torch
 
 MODEL_NAME = "gpt2"  # keep small by default for fast interactive startup;
-                      # change to "gpt2-medium"/"gpt2-large" for richer output
+                      # change to "gpt2-medium"/"gpt2-large" for richer output,
+                      # or a 7B checkpoint (e.g. "mistralai/Mistral-7B-v0.1",
+                      # "meta-llama/Llama-2-7b-hf") if you have a GPU with
+                      # >=16GB VRAM -- loaded in float16 via load_base_model().
 
 DEFAULT_EPISODES = {
     "legal": (
@@ -65,16 +68,10 @@ class Playground:
     server without some shared state) have somewhere to read/write."""
 
     def __init__(self, model_name: str = MODEL_NAME):
-        from transformers import GPT2LMHeadModel, GPT2Tokenizer
-        from episodic_memory import EpisodicMemorySystem
+        from episodic_memory import EpisodicMemorySystem, load_base_model
 
-        self.device = "cuda" if torch.cuda.is_available() else "cpu"
-        self.tokenizer = GPT2Tokenizer.from_pretrained(model_name)
-        self.tokenizer.pad_token = self.tokenizer.eos_token
-        base_model = GPT2LMHeadModel.from_pretrained(model_name).to(self.device).eval()
-
-        hidden_dim = base_model.config.n_embd
-        n_layer = base_model.config.n_layer
+        self.tokenizer, base_model, hidden_dim, n_layer = load_base_model(model_name)
+        self.device = next(base_model.parameters()).device
         mid = n_layer // 2
         layer_indices = [mid, mid + 1, mid + 2]
 
