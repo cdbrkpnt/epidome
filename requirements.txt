@@ -3,3 +3,6 @@ transformers>=4.30.0
 matplotlib>=3.5.0
 scipy>=1.9.0
 gradio>=4.0.0
+# Only needed for load_base_model(..., load_in_4bit=True) / playground.launch(load_in_4bit=True)
+accelerate>=0.26.0
+bitsandbytes>=0.43.0

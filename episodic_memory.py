@@ -237,13 +237,21 @@ def get_decoder_layers(base_model: nn.Module) -> nn.ModuleList:
 
 
 def load_base_model(model_name: str, device: Optional[str] = None,
-                     dtype: Optional[torch.dtype] = None):
+                     dtype: Optional[torch.dtype] = None, load_in_4bit: bool = False):
     """Loads a tokenizer + causal LM generically (GPT-2 family or a
     7B-class Llama/Mistral/Qwen/etc. checkpoint) and returns
     (tokenizer, base_model, hidden_dim, n_layer).
 
     dtype defaults to float16 on CUDA (a 7B model in float32 needs ~28GB
     just to load) and float32 on CPU.
+
+    load_in_4bit quantizes the (always-frozen) base model to ~1/4 the
+    memory via bitsandbytes -- e.g. ~14GB -> ~4-5GB for a 7B model -- which
+    matters on a single 16GB GPU (e.g. Kaggle's T4/P100) where a plain
+    float16 load leaves too little headroom for training activations and
+    OOMs. The episodic LoRA modes stay float32 and train normally on top;
+    only the frozen base weights are quantized. Requires `bitsandbytes`
+    and a CUDA device.
     """
     from transformers import AutoModelForCausalLM, AutoTokenizer
     device = device or ("cuda" if torch.cuda.is_available() else "cpu")
@@ -253,8 +261,20 @@ def load_base_model(model_name: str, device: Optional[str] = None,
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
-    base_model = AutoModelForCausalLM.from_pretrained(model_name, torch_dtype=dtype)
-    base_model = base_model.to(device).eval()
+    if load_in_4bit:
+        if device != "cuda":
+            raise ValueError("load_in_4bit requires a CUDA device.")
+        from transformers import BitsAndBytesConfig
+        quant_config = BitsAndBytesConfig(
+            load_in_4bit=True, bnb_4bit_compute_dtype=dtype,
+            bnb_4bit_quant_type="nf4", bnb_4bit_use_double_quant=True,
+        )
+        base_model = AutoModelForCausalLM.from_pretrained(
+            model_name, quantization_config=quant_config, device_map={"": 0},
+        ).eval()
+    else:
+        base_model = AutoModelForCausalLM.from_pretrained(model_name, torch_dtype=dtype)
+        base_model = base_model.to(device).eval()
 
     config = base_model.config
     hidden_dim = getattr(config, "hidden_size", None) or getattr(config, "n_embd")

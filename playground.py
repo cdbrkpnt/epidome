@@ -67,10 +67,11 @@ class Playground:
     callbacks (which can't easily share Python closures across a running
     server without some shared state) have somewhere to read/write."""
 
-    def __init__(self, model_name: str = MODEL_NAME):
+    def __init__(self, model_name: str = MODEL_NAME, load_in_4bit: bool = False):
         from episodic_memory import EpisodicMemorySystem, load_base_model
 
-        self.tokenizer, base_model, hidden_dim, n_layer = load_base_model(model_name)
+        self.tokenizer, base_model, hidden_dim, n_layer = load_base_model(
+            model_name, load_in_4bit=load_in_4bit)
         self.device = next(base_model.parameters()).device
         mid = n_layer // 2
         layer_indices = [mid, mid + 1, mid + 2]
@@ -78,7 +79,11 @@ class Playground:
         self.system = EpisodicMemorySystem(
             base_model=base_model, layer_indices=layer_indices,
             hidden_dim=hidden_dim, num_modes=8, rank=16,
-        ).to(self.device)
+        )
+        # Move only the (newly-created, always-float32) episodic layers --
+        # base_model is already correctly placed by load_base_model, and
+        # re-.to()-ing a 4bit-quantized base model is unsafe/unnecessary.
+        self.system.episodic_layers.to(self.device)
 
         self.episode_names = []
         self.episode_idx = {}
@@ -278,8 +283,8 @@ def build_app(playground: "Playground"):
     return app
 
 
-def launch(model_name: str = MODEL_NAME, share: bool = True):
-    playground = Playground(model_name=model_name)
+def launch(model_name: str = MODEL_NAME, share: bool = True, load_in_4bit: bool = False):
+    playground = Playground(model_name=model_name, load_in_4bit=load_in_4bit)
     app = build_app(playground)
     app.launch(share=share)
     return playground, app
