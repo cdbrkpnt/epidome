@@ -888,3 +888,87 @@ class EpisodicMemorySystem(nn.Module):
             self.sleep_prune(idx, rank=rank, gamma=prune_gamma, prune_threshold=prune_threshold)
             print(f"  Layer {idx}: episodic modes orthogonalized, shrunk by {prune_gamma}, pruned near-zero")
         print("[SLEEP] Complete.")
+
+    # ------------------------------------------------------------------
+    # Persistence: trained episodes live in a plain Python list
+    # (EpisodicLayer.episodes), not a registered nn.ModuleList attribute,
+    # so they are invisible to state_dict()/load_state_dict() -- these
+    # methods serialize the raw per-mode tensors directly instead.
+    # ------------------------------------------------------------------
+
+    def save_episodes(self, path: str):
+        """Saves every currently loaded episode (each mode's lora_A/lora_B/
+        resonance_key/key_norm, per layer, plus each layer's
+        crystallized_delta) to a single file, so trained voices survive a
+        process restart. Episode order/names come from episodes_metadata."""
+        layers_data = {}
+        for idx in self.layer_indices:
+            layer = self.episodic_layers[str(idx)]
+            episodes_data = []
+            for modes, alpha in layer.episodes:
+                modes_data = [
+                    {
+                        "lora_A": mode.lora_A.detach().cpu(),
+                        "lora_B": mode.lora_B.detach().cpu(),
+                        "resonance_key": mode.resonance_key.detach().cpu(),
+                        "key_norm": mode.key_norm.detach().cpu(),
+                    }
+                    for mode in modes
+                ]
+                episodes_data.append({"modes": modes_data, "alpha": alpha})
+            layers_data[idx] = {
+                "episodes": episodes_data,
+                "crystallized_delta": layer.crystallized_delta.detach().cpu(),
+            }
+        torch.save({
+            "episode_names": [m["name"] for m in self.episodes_metadata],
+            "hidden_dim": self.hidden_dim,
+            "rank": self.rank,
+            "layer_indices": list(self.layer_indices),
+            "layers": layers_data,
+        }, path)
+
+    def load_episodes(self, path: str, map_location: str = "cpu") -> List[str]:
+        """Restores episodes saved by save_episodes() onto this (freshly
+        constructed, episode-free) system. Requires the same layer_indices
+        and hidden_dim as when saved -- raises rather than silently loading
+        mismatched weight shapes. Each saved episode may have fewer modes
+        than num_modes_per_episode if sleep_prune() ran before saving; mode
+        lists are rebuilt to the saved size rather than assumed fixed."""
+        payload = torch.load(path, map_location=map_location)
+        if list(payload["layer_indices"]) != list(self.layer_indices):
+            raise ValueError(
+                f"Saved layer_indices {payload['layer_indices']} don't match "
+                f"this system's {self.layer_indices} -- load into a system "
+                f"built the same way (same base model/layer depth)."
+            )
+        if payload["hidden_dim"] != self.hidden_dim:
+            raise ValueError(
+                f"Saved hidden_dim {payload['hidden_dim']} != this system's "
+                f"{self.hidden_dim}."
+            )
+
+        device = next(self.parameters()).device
+        names = payload["episode_names"]
+        for idx in self.layer_indices:
+            layer = self.episodic_layers[str(idx)]
+            layer_data = payload["layers"][idx]
+            for ep_data in layer_data["episodes"]:
+                episode_idx = layer.add_episode()
+                modes, _ = layer.episodes[episode_idx]
+                saved_modes = ep_data["modes"]
+                if len(saved_modes) != len(modes):
+                    modes = nn.ModuleList([
+                        EpisodicMode(layer.hidden_dim, layer.rank).to(device)
+                        for _ in saved_modes
+                    ])
+                for mode, saved in zip(modes, saved_modes):
+                    mode.lora_A.data.copy_(saved["lora_A"].to(device))
+                    mode.lora_B.data.copy_(saved["lora_B"].to(device))
+                    mode.resonance_key.copy_(saved["resonance_key"].to(device))
+                    mode.key_norm.copy_(saved["key_norm"].to(device))
+                layer.episodes[episode_idx] = (modes, ep_data["alpha"])
+            layer.crystallized_delta.copy_(layer_data["crystallized_delta"].to(device))
+
+        self.episodes_metadata = [{"idx": i, "name": n} for i, n in enumerate(names)]
+        return names

@@ -185,6 +185,33 @@ class Playground:
             DEFAULT_EPISODE_LABELS.get(n, n) for n in self.episode_names
         )
 
+    def save_voices(self, path: str) -> str:
+        if not self.episode_names:
+            return "No voices loaded yet -- nothing to save."
+        if not path.strip():
+            return "Give the save file a path first."
+        self.system.save_episodes(path)
+        return f"Saved {len(self.episode_names)} voice(s) to '{path}'."
+
+    def load_voices(self, path: str) -> str:
+        if not path.strip():
+            return "Give the file path to load from."
+        if self.episode_names:
+            return (
+                "Voices already loaded this session -- restart the app before "
+                "loading a saved set, so voice indices stay consistent across layers."
+            )
+        try:
+            names = self.system.load_episodes(path, map_location=self.device)
+        except FileNotFoundError:
+            return f"No file found at '{path}'."
+        except Exception as e:
+            return f"Couldn't load '{path}': {e}"
+        self.episode_names = list(names)
+        self.episode_idx = {n: i for i, n in enumerate(names)}
+        self.resonance_baseline = None
+        return f"Loaded voice(s) from '{path}': {self.episode_names}"
+
     def train_and_run_controller(self, num_rollouts: int, rollout_len: int, max_new_tokens: int) -> str:
         import json
         if len(self.episode_names) < 2:
@@ -277,6 +304,20 @@ def build_app(playground: "Playground"):
             add_out = gr.Textbox(label="Result", lines=2)
             add_btn.click(lambda n, t, e: (playground.add_episode(n, t, num_epochs=int(e)), playground.episodes_status()),
                           inputs=[new_name, new_text, new_epochs], outputs=[add_out, status])
+
+            gr.Markdown("---")
+            gr.Markdown(
+                "**Save / load voices** -- training takes under a minute, but "
+                "saving lets you skip retraining next session."
+            )
+            voices_path = gr.Textbox(label="File path", value="voices.pt")
+            with gr.Row():
+                save_btn = gr.Button("Save loaded voices")
+                load_btn = gr.Button("Load voices from file")
+            voices_io_out = gr.Textbox(label="Result", lines=2)
+            save_btn.click(playground.save_voices, inputs=[voices_path], outputs=voices_io_out)
+            load_btn.click(lambda p: (playground.load_voices(p), playground.episodes_status()),
+                            inputs=[voices_path], outputs=[voices_io_out, status])
 
         with gr.Tab("Blend & Generate"):
             gr.Markdown(
