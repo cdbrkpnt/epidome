@@ -1,11 +1,18 @@
 """
-Web playground for the Episodic Memory Hallucinator.
+Voice Fusion Studio -- a creative-writing front end for the Episodic
+Memory Hallucinator engine (episodic_memory.py).
+
+Train a handful of short text samples into distinct "voices," then blend
+them at any mix ratio to generate hybrid prose no single voice could have
+produced on its own -- a legal brief fused with a myth, a drift from
+courtroom drama into epic verse, or an auto-mix that hunts for a
+coherent fusion on its own. This is a creative instrument, not a
+retrieval or knowledge-lookup tool: the hallucination *is* the product.
 
 A Gradio app -- run it in Colab (or locally with a GPU) and it launches a
-public, shareable web URL where you can interactively test the system:
-blend episodes and generate, add your own episodes on the fly, train and
-run the saddle-seeking controller, run the sleep phase, and get a
-meta-cognition commentary.
+public, shareable web URL where you can interactively train voices, blend
+and generate, run the auto-mix controller, and permanently merge a
+recurring blend into the base model.
 
 Usage (Colab):
     !python playground.py
@@ -13,9 +20,12 @@ Usage (Colab):
     from playground import launch
     launch()
 
-This intentionally keeps its own copy of the default episode texts
-(matching demo.py) rather than importing them from demo.py, since demo.py
-defines them as locals inside run() rather than module-level exports.
+Internally this still talks to episodic_memory.py in terms of "episodes"
+(the engine's own vocabulary) -- only the user-facing labels and copy
+below are reframed around "voices." This intentionally keeps its own copy
+of the default episode texts (matching demo.py) rather than importing
+them from demo.py, since demo.py defines them as locals inside run()
+rather than module-level exports.
 """
 import torch
 
@@ -24,6 +34,15 @@ MODEL_NAME = "gpt2"  # keep small by default for fast interactive startup;
                       # or a 7B checkpoint (e.g. "mistralai/Mistral-7B-v0.1",
                       # "meta-llama/Llama-2-7b-hf") if you have a GPU with
                       # >=16GB VRAM -- loaded in float16 via load_base_model().
+
+# Display names shown in the UI for the built-in example voices -- the
+# dict keys below stay as the engine's internal episode names.
+DEFAULT_EPISODE_LABELS = {
+    "legal": "Legal Brief",
+    "myth": "Ancient Myth",
+    "drama": "Crime Drama",
+    "gita": "Epic Verse",
+}
 
 DEFAULT_EPISODES = {
     "legal": (
@@ -104,7 +123,7 @@ class Playground:
         self.episode_names.append(name)
         self.episode_idx[name] = idx
         self.resonance_baseline = None  # stale, recompute lazily next time it's needed
-        return f"Encoded and trained '{name}' at index {idx}. Episodes now: {self.episode_names}"
+        return f"Trained voice '{name}'. Voices loaded so far: {self.episode_names}"
 
     def load_defaults(self, num_epochs: int = 80, lr: float = 1e-3) -> str:
         msgs = []
@@ -112,7 +131,7 @@ class Playground:
             if name in self.episode_idx:
                 continue
             msgs.append(self.add_episode(name, text, num_epochs=num_epochs, lr=lr))
-        return "\n".join(msgs) if msgs else "Default episodes already loaded."
+        return "\n".join(msgs) if msgs else "Example voices are already loaded."
 
     def _ensure_baseline(self, prompt_ids: torch.Tensor):
         if self.resonance_baseline is None and self.episode_names:
@@ -121,7 +140,7 @@ class Playground:
     def generate(self, prompt: str, alphas_json: str, temperature: float, max_new_tokens: int) -> str:
         import json
         if not self.episode_names:
-            return "No episodes loaded yet -- use the 'Episodes' tab first."
+            return "No voices loaded yet -- use the 'Voices' tab first."
         try:
             alphas_dict = json.loads(alphas_json)
         except Exception as e:
@@ -144,11 +163,11 @@ class Playground:
         )
         report = (
             f"{text}\n\n"
-            f"--- metrics ---\n"
-            f"perplexity: {metrics['avg_perplexity']:.3f}\n"
-            f"dominant episode: {metrics['dominant_episode']}\n"
-            f"resonance entropy: {metrics['resonance_entropy']:.3f}\n"
-            f"saddle state: {metrics['is_saddle']}"
+            f"--- blend report ---\n"
+            f"coherence (lower is more fluent): {metrics['avg_perplexity']:.3f}\n"
+            f"dominant voice: {metrics['dominant_episode']}\n"
+            f"blend intensity (how evenly voices are competing): {metrics['resonance_entropy']:.3f}\n"
+            f"true fusion detected: {metrics['is_saddle']}"
         )
         return report
 
@@ -161,13 +180,15 @@ class Playground:
 
     def episodes_status(self) -> str:
         if not self.episode_names:
-            return "No episodes loaded."
-        return "Episodes: " + ", ".join(f"{n} (idx {self.episode_idx[n]})" for n in self.episode_names)
+            return "No voices loaded yet."
+        return "Voices loaded: " + ", ".join(
+            DEFAULT_EPISODE_LABELS.get(n, n) for n in self.episode_names
+        )
 
     def train_and_run_controller(self, num_rollouts: int, rollout_len: int, max_new_tokens: int) -> str:
         import json
         if len(self.episode_names) < 2:
-            return "Need at least 2 episodes for the controller."
+            return "Need at least 2 voices for auto-mix."
         prompt_ids = torch.tensor(self.tokenizer.encode("The judgment of the heart"), dtype=torch.long)
         self.system.attach_controller(hidden_dim=64)
         self.system.train_controller(prompt_ids, num_rollouts=int(num_rollouts), rollout_len=int(rollout_len),
@@ -178,13 +199,13 @@ class Playground:
         self.controller_history = history
         text = self.tokenizer.decode(gen.cpu().tolist(), skip_special_tokens=True)
         return (
-            f"{text}\n\n--- final alphas ---\n{json.dumps(dict(zip(self.episode_names, history['alphas'][-1])), indent=2)}\n"
+            f"{text}\n\n--- final voice mix ---\n{json.dumps(dict(zip(self.episode_names, history['alphas'][-1])), indent=2)}\n"
             f"final temperature: {history['temperature'][-1]}"
         )
 
     def meta_commentary(self) -> str:
         if self.controller_history is None:
-            return "Run the controller first (Controller tab)."
+            return "Run auto-mix first (Auto-Mix tab)."
         from meta import MetaCognitionLayer
         if self.meta is None or self.meta.num_episodes != len(self.episode_names):
             self.meta = MetaCognitionLayer(num_episodes=len(self.episode_names), d_model=128, seq_len=8)
@@ -199,7 +220,7 @@ class Playground:
 
     def run_sleep(self, num_samples: int, ppl_threshold: float, crystallize_lr: float) -> str:
         if len(self.episode_names) < 2:
-            return "Need at least 2 episodes."
+            return "Need at least 2 voices."
         prompts = ["The judgment of the heart", "In the court of eternal night"]
         held_out_ids = torch.tensor(self.tokenizer.encode(
             "The court finds that the defendant's motion for summary judgment is denied."
@@ -226,57 +247,81 @@ class Playground:
 def build_app(playground: "Playground"):
     import gradio as gr
 
-    with gr.Blocks(title="Episodic Memory Hallucinator Playground") as app:
-        gr.Markdown("# Episodic Memory Hallucinator -- Playground")
+    with gr.Blocks(title="Voice Fusion Studio") as app:
+        gr.Markdown("# Voice Fusion Studio")
+        gr.Markdown(
+            "Train short text samples into distinct **voices**, then blend them at any "
+            "mix ratio to generate hybrid prose no single voice could write alone. "
+            "The blending is the point -- this is a creative instrument for writers, "
+            "not a factual-recall tool."
+        )
         status = gr.Markdown(playground.episodes_status())
 
-        with gr.Tab("Episodes"):
-            gr.Markdown("Load the default 4 episodes, or add your own (short, stylistically distinctive text).")
-            load_defaults_btn = gr.Button("Load default episodes (legal/myth/drama/gita)")
+        with gr.Tab("Voices"):
+            gr.Markdown(
+                "Load 4 example voices (a legal brief, a myth, crime drama, and epic verse), "
+                "or train your own from any short, stylistically distinctive text -- "
+                "a character's dialogue, an author's prose, a tone you want to capture."
+            )
+            load_defaults_btn = gr.Button("Load example voices")
             defaults_out = gr.Textbox(label="Result", lines=4)
             load_defaults_btn.click(lambda: (playground.load_defaults(), playground.episodes_status()),
                                      outputs=[defaults_out, status])
 
             gr.Markdown("---")
-            new_name = gr.Textbox(label="Episode name")
-            new_text = gr.Textbox(label="Training text (short, distinctive style)", lines=4)
+            gr.Markdown("**Train a voice of your own**")
+            new_name = gr.Textbox(label="Voice name")
+            new_text = gr.Textbox(label="Sample text (short, in this voice's distinctive style)", lines=4)
             new_epochs = gr.Slider(10, 200, value=80, step=10, label="Training epochs")
-            add_btn = gr.Button("Encode & train")
+            add_btn = gr.Button("Train this voice")
             add_out = gr.Textbox(label="Result", lines=2)
             add_btn.click(lambda n, t, e: (playground.add_episode(n, t, num_epochs=int(e)), playground.episodes_status()),
                           inputs=[new_name, new_text, new_epochs], outputs=[add_out, status])
 
-        with gr.Tab("Generate"):
+        with gr.Tab("Blend & Generate"):
+            gr.Markdown(
+                "Set a mix ratio across your loaded voices and generate. Two voices at "
+                "roughly equal weight tend to produce the most striking fusions."
+            )
             prompt = gr.Textbox(label="Prompt", value="The judgment of the heart")
-            alphas_json = gr.Textbox(label="Alphas (JSON: {\"episode\": weight, ...})",
+            alphas_json = gr.Textbox(label="Voice mix (JSON: {\"voice name\": weight, ...})",
                                       value="{}", lines=2)
-            fill_btn = gr.Button("Fill with uniform blend over loaded episodes")
+            fill_btn = gr.Button("Mix all voices evenly")
             fill_btn.click(lambda: playground.default_alphas_json(), outputs=alphas_json)
-            temp = gr.Slider(0.1, 2.0, value=0.9, step=0.05, label="Temperature")
+            temp = gr.Slider(0.1, 2.0, value=0.9, step=0.05, label="Temperature",
+                              info="Higher = more adventurous fusions, lower = safer and more literal.")
             max_tokens = gr.Slider(10, 150, value=50, step=5, label="Max new tokens")
-            gen_btn = gr.Button("Generate", variant="primary")
+            gen_btn = gr.Button("Generate blend", variant="primary")
             gen_out = gr.Textbox(label="Output", lines=10)
             gen_btn.click(playground.generate, inputs=[prompt, alphas_json, temp, max_tokens], outputs=gen_out)
 
-        with gr.Tab("Controller"):
-            gr.Markdown("Trains the saddle-seeking controller via REINFORCE, then generates with it.")
+        with gr.Tab("Auto-Mix"):
+            gr.Markdown(
+                "Instead of picking mix weights by hand, let the model search for a "
+                "coherent multi-voice fusion on its own -- it learns to keep more than "
+                "one voice engaged at once while staying readable."
+            )
             rollouts = gr.Slider(20, 300, value=100, step=10, label="Training rollouts")
             rollout_len = gr.Slider(4, 20, value=10, step=1, label="Rollout length")
             ctrl_max_tokens = gr.Slider(10, 80, value=40, step=5, label="Max new tokens (final generation)")
-            ctrl_btn = gr.Button("Train & generate", variant="primary")
+            ctrl_btn = gr.Button("Auto-mix & generate", variant="primary")
             ctrl_out = gr.Textbox(label="Output", lines=10)
             ctrl_btn.click(playground.train_and_run_controller,
                             inputs=[rollouts, rollout_len, ctrl_max_tokens], outputs=ctrl_out)
-            meta_btn = gr.Button("Meta-cognition commentary on the run above")
+            meta_btn = gr.Button("Narrate what it just did")
             meta_out = gr.Textbox(label="Commentary", lines=3)
             meta_btn.click(playground.meta_commentary, outputs=meta_out)
 
-        with gr.Tab("Sleep"):
-            gr.Markdown("Runs explore -> crystallize -> prune and reports held-out perplexity before/after.")
+        with gr.Tab("Merge Permanently"):
+            gr.Markdown(
+                "Fold a recurring multi-voice blend permanently into the base model, so "
+                "it stops needing an explicit mix next time. Reports fluency on a "
+                "held-out sample before and after."
+            )
             sleep_samples = gr.Slider(10, 100, value=30, step=5, label="Exploration samples")
-            sleep_threshold = gr.Slider(10, 150, value=80, step=5, label="Perplexity threshold")
-            sleep_lr = gr.Slider(0.05, 1.0, value=0.35, step=0.05, label="Crystallize learning rate")
-            sleep_btn = gr.Button("Run sleep phase", variant="primary")
+            sleep_threshold = gr.Slider(10, 150, value=80, step=5, label="Coherence threshold")
+            sleep_lr = gr.Slider(0.05, 1.0, value=0.35, step=0.05, label="Merge strength")
+            sleep_btn = gr.Button("Absorb blended voices", variant="primary")
             sleep_out = gr.Textbox(label="Result", lines=3)
             sleep_btn.click(playground.run_sleep, inputs=[sleep_samples, sleep_threshold, sleep_lr], outputs=sleep_out)
 
