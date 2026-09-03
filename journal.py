@@ -262,11 +262,24 @@ def compute_generation_metrics(system, tokenizer, generated: torch.Tensor, promp
 
     resonance = system._resonance_features(gen_dev)
     per_episode = resonance.view(len(episode_names), system.num_modes).mean(dim=-1)
-    probs = torch.softmax(per_episode, dim=-1)
+
+    # Raw cosine-similarity resonance across episodes clusters tightly
+    # together (typically within a few hundredths), so softmax(per_episode)
+    # on the raw values is always near-uniform regardless of which episode
+    # actually dominates -- entropy silently saturates at ln(num_episodes)
+    # every time instead of tracking the blend. Calibrating against the
+    # per-episode baseline (as is_saddle already does below) and sharpening
+    # with a temperature on the same scale as saddle_margin makes softmax
+    # actually sensitive to the differences that matter here.
+    entropy_temperature = 0.05
+    if resonance_baseline is not None:
+        calibrated = per_episode - resonance_baseline.to(per_episode.device)
+    else:
+        calibrated = per_episode - per_episode.mean()
+    probs = torch.softmax(calibrated / entropy_temperature, dim=-1)
     resonance_entropy = float(-(probs * (probs + 1e-9).log()).sum())
 
     if resonance_baseline is not None:
-        calibrated = per_episode - resonance_baseline.to(per_episode.device)
         sorted_vals, _ = torch.sort(calibrated, descending=True)
         is_saddle = bool(sorted_vals.numel() > 1 and sorted_vals[0] > saddle_margin and sorted_vals[1] > saddle_margin)
     else:
