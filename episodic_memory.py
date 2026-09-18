@@ -33,11 +33,28 @@ class EpisodicMode(nn.Module):
         h = h.to(self.lora_A.dtype)
         return h @ self.lora_A.to(h.device) @ self.lora_B.to(h.device)
 
-    def compute_resonance(self, h: torch.Tensor, temperature: float = 1.0) -> torch.Tensor:
-        """h: (batch, seq, hidden_dim) -> scores: (batch, seq)"""
+    def compute_resonance(self, h: torch.Tensor, center: Optional[torch.Tensor] = None,
+                          temperature: float = 1.0) -> torch.Tensor:
+        """h: (batch, seq, hidden_dim) -> scores: (batch, seq)
+
+        `center` is the layer's mean hidden state (EpisodicLayer.key_center).
+        Transformer hidden states are dominated by a component shared by every
+        token, so raw mean-vector keys sit at ~0.99 cosine to each other and
+        the softmax over modes comes out flat -- the gate stops discriminating
+        entirely. Measured on gpt2 mid-layer, four distinct episodes: raw
+        off-diagonal key cosine spread 0.005, centered 1.087. Subtracting the
+        common component from both sides leaves only the episode-specific
+        direction. Keys are stored uncentered, so updating the center never
+        invalidates one; passing center=None reproduces the old behaviour.
+        """
         h = h.to(self.resonance_key.dtype)
+        key = self.resonance_key.to(h.device)
+        if center is not None:
+            center = center.to(h.device, dtype=h.dtype)
+            h = h - center
+            key = key - center
         h_norm = h.norm(dim=-1, keepdim=True).clamp_min(1e-6)
-        key_normed = self.resonance_key.to(h.device) / self.key_norm.to(h.device)
+        key_normed = key / key.norm().clamp_min(1e-6)
         cosine_sim = (h / h_norm) @ key_normed
         # cosine_sim is already (batch, seq): matmul against the 1D key_normed
         # contracts the hidden dim without leaving a trailing singleton, so no
@@ -59,6 +76,33 @@ class EpisodicLayer(nn.Module):
         # Persistent, alpha-independent correction folded in by the sleep phase's
         # crystallization step: delta_W = U @ diag(lambda) @ U^T (see sleep_crystallize).
         self.register_buffer('crystallized_delta', torch.zeros(hidden_dim, hidden_dim))
+        # Mean hidden state observed at encode time, shared by every mode in
+        # this layer and subtracted from both sides of the resonance cosine
+        # (see EpisodicMode.compute_resonance). Zero until encode_episode
+        # populates it, which is exactly the old uncentered behaviour.
+        self.register_buffer('key_center', torch.zeros(hidden_dim))
+        self.register_buffer('center_count', torch.tensor(0.0))
+        # Sharpening applied to the resonance logits before the mode softmax.
+        # Resonance is a cosine, so it lives in [-1, 1] and the spread between
+        # the best- and worst-matching mode is typically ~0.2 -- softmax over
+        # that is near-uniform (e^0.2 ~= 1.2x), i.e. the gate averages every
+        # mode instead of selecting one, however good the keys are. This is a
+        # calibration knob, not a derived constant: the right value depends on
+        # the base model's hidden-state geometry and wants measuring per model
+        # (see menu_test.py --sweep). 1.0 preserves the pre-knob behaviour.
+        self.register_buffer('resonance_scale', torch.tensor(1.0))
+
+    def update_center(self, hiddens: torch.Tensor):
+        """Folds this episode's hidden states into the running mean.
+        hiddens: (num_tokens, hidden_dim). Count-weighted, so each episode
+        contributes in proportion to its length and the center stays correct
+        as episodes are added one at a time."""
+        if hiddens.shape[0] == 0:
+            return
+        hiddens = hiddens.to(self.key_center)
+        total = self.center_count + hiddens.shape[0]
+        self.key_center = (self.key_center * self.center_count + hiddens.sum(dim=0)) / total
+        self.center_count = total
 
     def add_episode(self) -> int:
         """Allocates a new episode slot and returns its index."""
@@ -89,7 +133,8 @@ class EpisodicLayer(nn.Module):
         per_episode = []
         for modes_list, _ in self.episodes:
             if modes_list:
-                res = torch.stack([mode.compute_resonance(hidden_states) for mode in modes_list], dim=-1)
+                res = torch.stack([mode.compute_resonance(hidden_states, self.key_center)
+                                   for mode in modes_list], dim=-1)
                 if res.shape[-1] < num_modes:
                     pad = hidden_states.new_zeros(*res.shape[:-1], num_modes - res.shape[-1])
                     res = torch.cat([res, pad], dim=-1)
@@ -118,9 +163,10 @@ class EpisodicLayer(nn.Module):
             if self.alphas[i] == 0 or not modes_list:
                 continue
             # Compute resonance for each mode: list of (batch, seq)
-            resonances = torch.stack([mode.compute_resonance(h_calc) for mode in modes_list], dim=-1)
+            resonances = torch.stack([mode.compute_resonance(h_calc, self.key_center)
+                                      for mode in modes_list], dim=-1)
             # (batch, seq, num_modes)
-            mode_weights = F.softmax(resonances, dim=-1).unsqueeze(-1)
+            mode_weights = F.softmax(resonances * self.resonance_scale, dim=-1).unsqueeze(-1)
             # (batch, seq, num_modes, 1)
             deltas = torch.stack([mode.compute_delta(h_calc) for mode in modes_list], dim=-2)
             # (batch, seq, num_modes, hidden_dim)
@@ -309,6 +355,14 @@ class EpisodicMemorySystem(nn.Module):
         for param in self.episodic_layers.parameters():
             param.requires_grad = True
 
+    def set_resonance_scale(self, scale: float):
+        """Sets the mode-gate sharpening on every episodic layer at once.
+        See EpisodicLayer's resonance_scale buffer for what it does and why
+        it needs calibrating per base model."""
+        for idx in self.layer_indices:
+            layer = self.episodic_layers[str(idx)]
+            layer.resonance_scale.fill_(float(scale))
+
     def encode_episode(self, episode_tokens: torch.Tensor, name: str = "") -> int:
         """Encodes a new episode and returns its index."""
         # Add episode slots
@@ -350,6 +404,7 @@ class EpisodicMemorySystem(nn.Module):
             # Concatenate across batch: (batch, seq, hidden) -> (seq, hidden)
             hiddens = torch.cat(hidden_traces[str(idx)], dim=1).squeeze(0)
             modes, _ = layer.episodes[episode_idx]
+            layer.update_center(hiddens)
 
             if hiddens.shape[0] >= len(modes):
                 # K-means clustering
@@ -899,7 +954,7 @@ class EpisodicMemorySystem(nn.Module):
     def save_episodes(self, path: str):
         """Saves every currently loaded episode (each mode's lora_A/lora_B/
         resonance_key/key_norm, per layer, plus each layer's
-        crystallized_delta) to a single file, so trained voices survive a
+        crystallized_delta and key_center) to a single file, so trained voices survive a
         process restart. Episode order/names come from episodes_metadata."""
         layers_data = {}
         for idx in self.layer_indices:
@@ -919,6 +974,9 @@ class EpisodicMemorySystem(nn.Module):
             layers_data[idx] = {
                 "episodes": episodes_data,
                 "crystallized_delta": layer.crystallized_delta.detach().cpu(),
+                "key_center": layer.key_center.detach().cpu(),
+                "center_count": layer.center_count.detach().cpu(),
+                "resonance_scale": layer.resonance_scale.detach().cpu(),
             }
         torch.save({
             "episode_names": [m["name"] for m in self.episodes_metadata],
@@ -969,6 +1027,13 @@ class EpisodicMemorySystem(nn.Module):
                     mode.key_norm.copy_(saved["key_norm"].to(device))
                 layer.episodes[episode_idx] = (modes, ep_data["alpha"])
             layer.crystallized_delta.copy_(layer_data["crystallized_delta"].to(device))
+            # Voices saved before resonance centering have no center; zero
+            # leaves them scoring exactly as they did when they were saved.
+            if "key_center" in layer_data:
+                layer.key_center.copy_(layer_data["key_center"].to(device))
+                layer.center_count.copy_(layer_data["center_count"].to(device))
+            if "resonance_scale" in layer_data:
+                layer.resonance_scale.copy_(layer_data["resonance_scale"].to(device))
 
         self.episodes_metadata = [{"idx": i, "name": n} for i, n in enumerate(names)]
         return names
