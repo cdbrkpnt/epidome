@@ -205,7 +205,8 @@ def resonance_flip_test(system, tokenizer, prompt_ids, from_episode: int, to_epi
 
 def run_eval_suite(system, tokenizer, episode_texts: Dict[str, str],
                     episode_ids_by_name: Dict[str, int], prompt_ids,
-                    n_novelty: int = 2, max_new_tokens: int = 100, resonance_baseline=None) -> Dict:
+                    n_novelty: int = 2, max_new_tokens: int = 100, resonance_baseline=None,
+                    flip_trials: int = 5, flip_window: int = 20) -> Dict:
     """Runs all three tests between the first two named episodes and prints
     a pass/fail summary against the targets: purity log-likelihood margin
     > 0, blend closes >20% of the pure-mode novelty headroom, flip
@@ -258,22 +259,35 @@ def run_eval_suite(system, tokenizer, episode_texts: Dict[str, str],
     print(f"    text: {_snippet(novelty['blend']['text'])}")
 
     print("\n" + "=" * 60)
-    print("RESONANCE FLIP TEST (target <3 tokens to flip)")
+    print(f"RESONANCE FLIP TEST (median of {flip_trials} trials, target <3 tokens to flip)")
     print("=" * 60)
-    flip_ab = resonance_flip_test(system, tokenizer, prompt_ids, from_episode=idx_a, to_episode=idx_b,
-                                   resonance_baseline=resonance_baseline)
-    flip_str = f"{flip_ab['flip_token']} tokens" if flip_ab['flip_token'] is not None else "never flipped"
-    passed = flip_ab['flip_token'] is not None and flip_ab['flip_token'] < 3
-    print(f"  {name_a} -> {name_b}: flipped after {flip_str} -> {'PASS' if passed else 'FAIL'}")
-    print(f"    resonance trail (per episode, per step): {flip_ab['per_step_resonance'][:8]}")
-    print(f"    text: {_snippet(flip_ab['text'])}")
-    flip_ba = resonance_flip_test(system, tokenizer, prompt_ids, from_episode=idx_b, to_episode=idx_a,
-                                   resonance_baseline=resonance_baseline)
-    flip_str = f"{flip_ba['flip_token']} tokens" if flip_ba['flip_token'] is not None else "never flipped"
-    passed = flip_ba['flip_token'] is not None and flip_ba['flip_token'] < 3
-    print(f"  {name_b} -> {name_a}: flipped after {flip_str} -> {'PASS' if passed else 'FAIL'}")
-    print(f"    resonance trail (per episode, per step): {flip_ba['per_step_resonance'][:8]}")
-    print(f"    text: {_snippet(flip_ba['text'])}")
+
+    def run_flip(src, dst, label):
+        # One trial is not a measurement here: generation is stochastic, and
+        # the same direction was seen flipping at 0 tokens in one run and
+        # never in the next. Report the median over `flip_trials` instead --
+        # a metric that swings between best and worst case on a reroll can't
+        # tell you whether a change helped.
+        trials = [resonance_flip_test(system, tokenizer, prompt_ids, from_episode=src, to_episode=dst,
+                                       resonance_baseline=resonance_baseline,
+                                       max_new_tokens=flip_window)
+                  for _ in range(flip_trials)]
+        # A trial that never flipped scores as the full window, so it sorts
+        # worse than any trial that did flip.
+        scored = sorted(t["flip_token"] if t["flip_token"] is not None else flip_window
+                        for t in trials)
+        median = scored[len(scored) // 2]
+        never = sum(1 for t in trials if t["flip_token"] is None)
+        passed = median < 3
+        print(f"  {label}: median {median} tokens to flip "
+              f"({never}/{flip_trials} never flipped; all trials: {scored}) "
+              f"-> {'PASS' if passed else 'FAIL'}")
+        print(f"    resonance trail (per episode, per step): {trials[0]['per_step_resonance'][:8]}")
+        print(f"    text: {_snippet(trials[0]['text'])}")
+        return {"median_flip_token": median, "never_flipped": never, "trials": trials}
+
+    flip_ab = run_flip(idx_a, idx_b, f"{name_a} -> {name_b}")
+    flip_ba = run_flip(idx_b, idx_a, f"{name_b} -> {name_a}")
 
     return {
         "purity": {name_a: purity_a, name_b: purity_b},
