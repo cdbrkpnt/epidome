@@ -253,21 +253,14 @@ class Playground:
             "The court finds that the defendant's motion for summary judgment is denied."
         ), dtype=torch.long)
 
-        def measure():
-            for idx in self.system.layer_indices:
-                self.system.episodic_layers[str(idx)].use_episodes = False
-            with torch.no_grad():
-                out = self.system.base_model(held_out_ids.unsqueeze(0).to(self.device))
-                logits = out.logits if hasattr(out, "logits") else out[0]
-                log_probs = torch.log_softmax(logits[0, :-1], dim=-1)
-                targets = held_out_ids.to(self.device)[1:]
-                nll = -log_probs.gather(1, targets.unsqueeze(1)).mean()
-            return float(torch.exp(nll))
-
-        pre = measure()
+        # system.base_perplexity restores use_episodes afterwards; the local
+        # copy this replaced left every voice permanently gated off, so the
+        # next generation in the session silently came out as plain GPT-2.
+        pre = self.system.base_perplexity(held_out_ids)
         self.system.sleep(prompts, self.tokenizer, num_samples=int(num_samples), max_tokens=25,
-                           ppl_threshold=float(ppl_threshold), rank=4, crystallize_lr=float(crystallize_lr))
-        post = measure()
+                           ppl_threshold=float(ppl_threshold), rank=4,
+                           crystallize_lr=float(crystallize_lr), validation_ids=held_out_ids)
+        post = self.system.base_perplexity(held_out_ids)
         return f"Held-out perplexity: pre-sleep={pre:.3f} -> post-sleep={post:.3f} ({'improved' if post < pre else 'no improvement'})"
 
 

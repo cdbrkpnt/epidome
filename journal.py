@@ -45,7 +45,7 @@ CREATE TABLE IF NOT EXISTS generations (
     episode_b TEXT,
     novelty REAL,            -- fraction of novel n-grams, if measured
     resonance_entropy REAL,  -- H(mean per-episode resonance)
-    is_saddle BOOLEAN        -- top-2 episodes' resonance both > 0.3
+    is_saddle BOOLEAN        -- runner-up episode resonates comparably to the winner
 );
 
 CREATE TABLE IF NOT EXISTS proto_modes (
@@ -234,7 +234,7 @@ def compute_generation_metrics(system, tokenizer, generated: torch.Tensor, promp
                                 alphas: List[float], temperature: float,
                                 episode_names: List[str],
                                 resonance_baseline: Optional[torch.Tensor] = None,
-                                saddle_margin: float = 0.05) -> Dict:
+                                saddle_ratio: float = 0.5) -> Dict:
     """Computes the metrics needed for log_generation() from a finished
     generation: avg_perplexity (under the given alphas), resonance_entropy
     and is_saddle (from the model's own resonance signal at the final
@@ -260,7 +260,10 @@ def compute_generation_metrics(system, tokenizer, generated: torch.Tensor, promp
     mean_nll = -log_probs.gather(1, targets.unsqueeze(1)).mean().item()
     avg_perplexity = float(torch.exp(torch.tensor(mean_nll)))
 
-    resonance = system._resonance_features(gen_dev)
+    # Averaged over the generation, not just its last token: this metric
+    # summarizes a finished text, and a one-token snapshot is too noisy
+    # for that (it swung the journal between 4 saddles and 0 across runs).
+    resonance = system._resonance_features(gen_dev, last_only=False)
     per_episode = resonance.view(len(episode_names), system.num_modes).mean(dim=-1)
 
     # Raw cosine-similarity resonance across episodes clusters tightly
@@ -269,7 +272,7 @@ def compute_generation_metrics(system, tokenizer, generated: torch.Tensor, promp
     # actually dominates -- entropy silently saturates at ln(num_episodes)
     # every time instead of tracking the blend. Calibrating against the
     # per-episode baseline (as is_saddle already does below) and sharpening
-    # with a temperature on the same scale as saddle_margin makes softmax
+    # with a small temperature makes softmax
     # actually sensitive to the differences that matter here.
     entropy_temperature = 0.05
     if resonance_baseline is not None:
@@ -280,8 +283,15 @@ def compute_generation_metrics(system, tokenizer, generated: torch.Tensor, promp
     resonance_entropy = float(-(probs * (probs + 1e-9).log()).sum())
 
     if resonance_baseline is not None:
+        # Scale-free: a saddle is a runner-up episode that resonates
+        # COMPARABLY to the winner, not one that clears some absolute number.
+        # Calibrated resonance magnitudes depend on the base model and the
+        # episode set (~0.01-0.07 on gpt2-large), so a fixed margin of 0.05
+        # flipped the whole journal between 7 saddles and 0 across runs that
+        # were otherwise identical.
         sorted_vals, _ = torch.sort(calibrated, descending=True)
-        is_saddle = bool(sorted_vals.numel() > 1 and sorted_vals[0] > saddle_margin and sorted_vals[1] > saddle_margin)
+        is_saddle = bool(sorted_vals.numel() > 1 and sorted_vals[0] > 0
+                         and sorted_vals[1] > saddle_ratio * sorted_vals[0])
     else:
         sorted_vals, _ = torch.sort(per_episode, descending=True)
         is_saddle = bool(sorted_vals.numel() > 1 and sorted_vals[0] > 0.3 and sorted_vals[1] > 0.3)

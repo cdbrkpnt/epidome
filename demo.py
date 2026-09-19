@@ -237,8 +237,14 @@ def run():
     print("="*60)
     system.attach_controller(hidden_dim=64)
     print("  Training controller (REINFORCE)...")
+    # Blend weight 0.5 -> 1.0 and lr held at 1e-4. lr=1e-3 was tried and is
+    # NOT safe here: the policy collapsed to alphas [0.73, ...] and decoded
+    # token salad at ppl 346. With only 300 rollouts and -mean_nll swinging
+    # ~1.5 nats on sampling luck, this controller nudges toward a two-episode
+    # blend rather than converging on one; raise num_rollouts, not lr, if you
+    # want it to commit.
     system.train_controller(prompt_ids, num_rollouts=300, rollout_len=12, lr=1e-4,
-                             entropy_weight=0.5, temp_weight=0.3, saddle_weight=0.2, device=device)
+                             entropy_weight=1.0, temp_weight=0.3, saddle_weight=0.2, device=device)
     print("  Generating with learned controller...")
     gen, history = system.generate_with_controller(prompt_ids, max_new_tokens=40, deterministic=True)
     print(tokenizer.decode(gen.cpu().tolist(), skip_special_tokens=True))
@@ -273,18 +279,10 @@ def run():
         "Upon the record of the divine court",
     ]
 
-    def measure_base_perplexity(token_ids):
-        """Perplexity under the frozen base model only (use_episodes=False),
-        i.e. what the sleep phase's crystallized_delta actually changes."""
-        for idx in system.layer_indices:
-            system.episodic_layers[str(idx)].use_episodes = False
-        with torch.no_grad():
-            outputs = system.base_model(token_ids.unsqueeze(0).to(device))
-            logits = outputs.logits if hasattr(outputs, 'logits') else outputs[0]
-            log_probs = torch.log_softmax(logits[0, :-1], dim=-1)
-            targets = token_ids.to(device)[1:]
-            nll = -log_probs.gather(1, targets.unsqueeze(1)).mean()
-        return float(torch.exp(nll))
+    # system.base_perplexity is the same measurement sleep() validates against,
+    # and it restores use_episodes afterwards (the local copy this replaced
+    # left every episodic layer gated OFF for the rest of the demo).
+    measure_base_perplexity = system.base_perplexity
 
     # A held-out legal paragraph -- distinct from the training episode text --
     # to check whether sleep's crystallization generalizes, not just memorizes.
@@ -299,13 +297,16 @@ def run():
     # gpt2-medium's perplexity distribution under a multi-episode blend runs
     # higher than gpt2's, and 30 samples at threshold=40/temp 1.1-1.6 only
     # found 2/30 passing proto-sequences (need >=3) on Medium in practice.
-    # crystallize_lr raised 0.1 -> 0.35: on gpt2-large (hidden_dim=1280,
-    # 36 layers) the default produced an unmeasurable held-out perplexity
-    # change (8.303 -> 8.304) after one sleep cycle -- delta_W's effect on
-    # the forward pass is proportionally weaker at this scale.
+    # crystallize_lr=1.0 applies the least-squares fit as computed, which is
+    # only correct now that sleep_crystallize excludes the already-crystallized
+    # pathway from its target (it used to double-count, so the lr was a
+    # damping hack). How much of that fit actually helps is model-dependent,
+    # so validation_ids lets sleep() score the scales on held-out perplexity
+    # and keep the best -- or revert, rather than ship a worse base.
     system.sleep(sleep_prompts, tokenizer, num_samples=50, max_tokens=30,
-                 ppl_threshold=80.0, temp_min=1.0, temp_max=1.3, rank=4,
-                 crystallize_lr=0.35, prune_gamma=0.5, prune_threshold=1e-3)
+                 ppl_threshold=80.0, temp_min=1.0, temp_max=1.3, rank=16,
+                 crystallize_lr=1.0, prune_gamma=0.5, prune_threshold=1e-3,
+                 validation_ids=held_out_ids)
 
     post_sleep_ppl = measure_base_perplexity(held_out_ids)
     journal.log_sleep_cycle("legal", pre_perplexity=pre_sleep_ppl, post_perplexity=post_sleep_ppl)

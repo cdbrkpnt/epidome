@@ -1,4 +1,3 @@
-import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -507,20 +506,27 @@ class EpisodicMemorySystem(nn.Module):
         self.controller = SaddleController(num_episodes, self.num_modes, hidden_dim).to(device)
         return self.controller
 
-    def _resonance_features(self, generated: torch.Tensor) -> torch.Tensor:
-        """Runs one forward pass and harvests per-(episode, mode) resonance at
-        the last token position, averaged across episodic layers. Resonance is
-        computed independent of the current alpha gating, since hooks observe
-        the raw input to each EpisodicLayer before any gating is applied.
+    def _resonance_features(self, generated: torch.Tensor, last_only: bool = True) -> torch.Tensor:
+        """Runs one forward pass and harvests per-(episode, mode) resonance,
+        averaged across episodic layers. Resonance is computed independent of
+        the current alpha gating, since hooks observe the raw input to each
+        EpisodicLayer before any gating is applied.
+
+        `last_only` (the default) reads the final token position -- the right
+        choice for the controller and the flip test, which are asking "what is
+        resonating right now". Pass False to average over every position
+        instead, which is what summarizing a finished generation wants: a
+        single-token snapshot is noisy enough that the same demo swung between
+        4 journaled saddle states and 0 across otherwise identical runs.
         """
         device = next(self.parameters()).device
         captured = {}
 
         def make_hook(idx):
             def hook(module, inp, out):
-                h_last = inp[0][:, -1:, :]  # (batch, 1, hidden)
-                res = module.compute_all_resonances(h_last)  # (batch, 1, num_episodes, num_modes)
-                captured[idx] = res[0, 0]  # (num_episodes, num_modes)
+                h = inp[0][:, -1:, :] if last_only else inp[0]
+                res = module.compute_all_resonances(h)  # (batch, seq, num_episodes, num_modes)
+                captured[idx] = res[0].mean(dim=0)  # (num_episodes, num_modes)
             return hook
 
         hooks = []
@@ -655,15 +661,16 @@ class EpisodicMemorySystem(nn.Module):
         stochastically picks alphas/temperature/saddle-trigger at every step.
         Reward is:
 
-            -mean_nll + entropy_weight * H(alphas) + temp_weight * temperature
+            -mean_nll + entropy_weight * blend_bonus + temp_weight * temperature
                       + saddle_weight * saddle_bonus
 
         where mean_nll is token NLL evaluated at temperature=1 (see below for
-        why), H(alphas) is the entropy of the chosen alpha distribution
-        CLAMPED AT ln(2) (bonus for keeping multiple episodes active rather
-        than collapsing to one -- but capped, because an uncapped entropy
-        bonus is maximized by the uniform distribution and drives the policy
-        to tie every episode at 1/n instead of finding a two-episode saddle), temperature is the raw sampling temperature (a direct bonus for
+        why), blend_bonus is 2x the second-largest alpha (peaks at a 50/50
+        two-episode saddle, 0 for a pure episode, 0.5 for a uniform tie --
+        it replaced an entropy bonus, which is maximized by the uniform
+        distribution and therefore paid the policy to tie every episode at
+        1/n instead of finding a saddle; `entropy_weight` keeps its name for
+        API compatibility), temperature is the raw sampling temperature (a direct bonus for
         not freezing into near-greedy decoding, replacing an earlier
         deviation-from-1.0 penalty), and saddle_bonus is the second-highest
         per-episode resonance at the current step (bonus for a genuine
@@ -708,7 +715,7 @@ class EpisodicMemorySystem(nn.Module):
             alphas = torch.full((num_episodes,), 1.0 / num_episodes, device=device)
             rolling_nll = torch.tensor(2.0, device=device)
             override_remaining = 0
-            log_probs, entropies, nlls, temps, saddle_bonuses = [], [], [], [], []
+            log_probs, entropies, nlls, temps, saddle_bonuses, blend_bonuses = [], [], [], [], [], []
 
             for _ in range(rollout_len):
                 resonance = self._resonance_features(generated)
@@ -723,6 +730,7 @@ class EpisodicMemorySystem(nn.Module):
                     override_remaining = self.controller.saddle_override_len
 
                 entropies.append(-(alphas * (alphas + 1e-9).log()).sum())
+                blend_bonuses.append(2.0 * torch.topk(alphas, min(2, num_episodes)).values[-1])
                 temps.append(temperature.detach())
                 per_episode_resonance = resonance.view(num_episodes, num_modes).mean(dim=-1)
                 saddle_bonuses.append(self._saddle_bonus(per_episode_resonance).detach())
@@ -745,16 +753,21 @@ class EpisodicMemorySystem(nn.Module):
 
             mean_nll = torch.stack(nlls).mean()
             perplexity = torch.exp(mean_nll)  # kept only for logging
-            # Cap the entropy bonus at ln(2): a saddle is TWO episodes
-            # competing, not all of them tied. Uncapped, the bonus is maximized
-            # by the uniform distribution, so the policy collapses to
-            # [0.25, 0.25, 0.25, 0.25] with entropy pinned at ln(num_episodes)
-            # and the saddle head never firing (gpt2-large: entropy 1.37 vs
-            # ln(4)=1.386 for all 300 rollouts).
-            mean_entropy = torch.stack(entropies).mean().clamp_max(math.log(2.0))
+            mean_entropy = torch.stack(entropies).mean()  # logging only
+            # Blend bonus: 2 * (second-largest alpha). This peaks at 1.0 for a
+            # clean 50/50 two-episode saddle, falls to 0.5 for a uniform tie
+            # over 4 episodes, and to 0 for a pure single episode. An entropy
+            # bonus was used here before and is the wrong shape: entropy is
+            # maximized by the uniform distribution, so it actively paid the
+            # policy to tie every episode at 1/n -- observed on gpt2-large as
+            # alphas frozen at [0.25, 0.25, 0.25, 0.25] for all 300 rollouts
+            # with the saddle head never firing. Capping entropy at ln(2) only
+            # makes the term a constant (no incentive either way); this one
+            # actually pulls mass onto exactly two episodes.
             mean_temp = torch.stack(temps).mean()
             mean_saddle_bonus = torch.stack(saddle_bonuses).mean()
-            reward = (-mean_nll + entropy_weight * mean_entropy + temp_weight * mean_temp
+            mean_blend = torch.stack(blend_bonuses).mean()
+            reward = (-mean_nll + entropy_weight * mean_blend + temp_weight * mean_temp
                       + saddle_weight * mean_saddle_bonus).item()
 
             advantage = reward - baseline
@@ -770,12 +783,18 @@ class EpisodicMemorySystem(nn.Module):
 
             optimizer.zero_grad()
             policy_loss.backward()
+            # Normalizing the advantage makes every step the same size, so a
+            # single unlucky rollout can shove the policy into a degenerate
+            # corner it never leaves (observed at lr=1e-3: alphas collapsed to
+            # [0.73, ...] and the decoded text became token salad at ppl 346).
+            torch.nn.utils.clip_grad_norm_(self.controller.parameters(), 1.0)
             optimizer.step()
 
             if (rollout + 1) % 10 == 0:
                 print(f"  Rollout {rollout+1}/{num_rollouts} | reward={reward:.4f} "
                       f"ppl={perplexity.item():.3f} entropy={mean_entropy.item():.3f} "
-                      f"temp={mean_temp.item():.3f} saddle_bonus={mean_saddle_bonus.item():.3f}")
+                      f"temp={mean_temp.item():.3f} blend={mean_blend.item():.3f} "
+                      f"saddle_bonus={mean_saddle_bonus.item():.3f}")
 
         self.controller.eval()
 
@@ -946,11 +965,44 @@ class EpisodicMemorySystem(nn.Module):
                     kept.append(mode)
             layer.episodes[episode_idx] = (nn.ModuleList(kept), alpha)
 
+    @torch.no_grad()
+    def base_perplexity(self, token_ids: torch.Tensor) -> float:
+        """Perplexity of `token_ids` under the base pathway only (episodic
+        modes gated off, crystallized_delta still applied). This is what the
+        sleep phase is supposed to improve: knowledge moved out of the
+        episodic gate and into the base."""
+        device = next(self.parameters()).device
+        was_on = {idx: self.episodic_layers[str(idx)].use_episodes for idx in self.layer_indices}
+        for idx in self.layer_indices:
+            self.episodic_layers[str(idx)].use_episodes = False
+        try:
+            ids = token_ids.to(device)
+            outputs = self.base_model(ids.unsqueeze(0))
+            logits = outputs.logits if hasattr(outputs, 'logits') else outputs[0]
+            log_probs = F.log_softmax(logits[0, :-1], dim=-1)
+            nll = -log_probs.gather(1, ids[1:].unsqueeze(1)).mean()
+            return float(torch.exp(nll))
+        finally:
+            for idx, flag in was_on.items():
+                self.episodic_layers[str(idx)].use_episodes = flag
+
     def sleep(self, prompts: List[str], tokenizer, num_samples: int = 20, max_tokens: int = 30,
               ppl_threshold: float = 40.0, temp_min: float = 1.1, temp_max: float = 1.6,
               rank: int = 4, crystallize_lr: float = 1.0,
-              prune_gamma: float = 0.5, prune_threshold: float = 1e-3):
-        """Runs the full explore -> crystallize -> prune consolidation cycle."""
+              prune_gamma: float = 0.5, prune_threshold: float = 1e-3,
+              validation_ids: Optional[torch.Tensor] = None,
+              scale_grid: Tuple[float, ...] = (1.0, 0.5, 0.25, 0.1)):
+        """Runs the full explore -> crystallize -> prune consolidation cycle.
+
+        If `validation_ids` is given, the crystallized correction is not
+        trusted blind: it is applied at each scale in `scale_grid` and scored
+        by held-out base perplexity, and the best scale is kept -- including
+        0.0 (revert) if none of them beat the pre-sleep model. Without this,
+        how much crystallized mass helps is a hand-tuned magic number that
+        has to be re-guessed per base model: on gpt2-large, rank 4 at 0.35
+        improved held-out perplexity 8.303 -> 8.284 while rank 16 at 1.0
+        made it worse (8.339). Consolidation that silently degrades the base
+        is the one outcome a sleep phase must never ship."""
         print("[SLEEP] Phase 1: Exploration...")
         proto = self.sleep_explore(prompts, tokenizer, num_samples=num_samples, max_tokens=max_tokens,
                                     ppl_threshold=ppl_threshold, temp_min=temp_min, temp_max=temp_max)
@@ -960,9 +1012,35 @@ class EpisodicMemorySystem(nn.Module):
             return
 
         print("[SLEEP] Phase 2: Crystallization...")
+        before = {idx: self.episodic_layers[str(idx)].crystallized_delta.detach().clone()
+                  for idx in self.layer_indices}
         for idx in self.layer_indices:
             ok = self.sleep_crystallize(proto, idx, rank=rank, lr=crystallize_lr)
             print(f"  Layer {idx}: {'crystallized new base attractor' if ok else 'failed to crystallize'}")
+
+        if validation_ids is not None:
+            added = {idx: self.episodic_layers[str(idx)].crystallized_delta.detach() - before[idx]
+                     for idx in self.layer_indices}
+
+            def apply_scale(scale: float) -> float:
+                with torch.no_grad():
+                    for idx in self.layer_indices:
+                        self.episodic_layers[str(idx)].crystallized_delta.copy_(
+                            before[idx] + scale * added[idx])
+                return self.base_perplexity(validation_ids)
+
+            scored = {0.0: apply_scale(0.0)}
+            for scale in scale_grid:
+                scored[scale] = apply_scale(scale)
+            best = min(scored, key=scored.get)
+            apply_scale(best)
+            print(f"  Validated: kept scale={best} (held-out ppl "
+                  + ", ".join(f"{k:g}->{v:.3f}" for k, v in sorted(scored.items())) + ")")
+            if best == 0.0:
+                print("  No scale improved held-out perplexity: crystallization reverted, "
+                      "skipping pruning (nothing was absorbed into the base).")
+                print("[SLEEP] Complete.")
+                return
 
         print("[SLEEP] Phase 3: Pruning...")
         for idx in self.layer_indices:

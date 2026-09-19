@@ -1,2 +1,8 @@
 __pycache__/
 *.pyc
+
+# run artifacts
+journal.db
+cognitive_map.png
+phenomenological_experiment.csv
+*.pt
