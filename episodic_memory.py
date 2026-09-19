@@ -1,3 +1,4 @@
+import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -659,8 +660,10 @@ class EpisodicMemorySystem(nn.Module):
 
         where mean_nll is token NLL evaluated at temperature=1 (see below for
         why), H(alphas) is the entropy of the chosen alpha distribution
-        (bonus for keeping multiple episodes active rather than collapsing to
-        one), temperature is the raw sampling temperature (a direct bonus for
+        CLAMPED AT ln(2) (bonus for keeping multiple episodes active rather
+        than collapsing to one -- but capped, because an uncapped entropy
+        bonus is maximized by the uniform distribution and drives the policy
+        to tie every episode at 1/n instead of finding a two-episode saddle), temperature is the raw sampling temperature (a direct bonus for
         not freezing into near-greedy decoding, replacing an earlier
         deviation-from-1.0 penalty), and saddle_bonus is the second-highest
         per-episode resonance at the current step (bonus for a genuine
@@ -697,6 +700,7 @@ class EpisodicMemorySystem(nn.Module):
         num_episodes = len(self.episodes_metadata)
         num_modes = self.num_modes
         baseline = 0.0
+        reward_var = 1.0
         prompt_ids = prompt_ids.to(device)
 
         for rollout in range(num_rollouts):
@@ -741,13 +745,25 @@ class EpisodicMemorySystem(nn.Module):
 
             mean_nll = torch.stack(nlls).mean()
             perplexity = torch.exp(mean_nll)  # kept only for logging
-            mean_entropy = torch.stack(entropies).mean()
+            # Cap the entropy bonus at ln(2): a saddle is TWO episodes
+            # competing, not all of them tied. Uncapped, the bonus is maximized
+            # by the uniform distribution, so the policy collapses to
+            # [0.25, 0.25, 0.25, 0.25] with entropy pinned at ln(num_episodes)
+            # and the saddle head never firing (gpt2-large: entropy 1.37 vs
+            # ln(4)=1.386 for all 300 rollouts).
+            mean_entropy = torch.stack(entropies).mean().clamp_max(math.log(2.0))
             mean_temp = torch.stack(temps).mean()
             mean_saddle_bonus = torch.stack(saddle_bonuses).mean()
             reward = (-mean_nll + entropy_weight * mean_entropy + temp_weight * mean_temp
                       + saddle_weight * mean_saddle_bonus).item()
 
             advantage = reward - baseline
+            # Scale by a running std of the advantage: token-level NLL luck
+            # dominates the raw reward spread (rollout rewards ranged -0.4 to
+            # -4.0), so unnormalized advantages make the REINFORCE step size
+            # track sampling noise rather than action quality.
+            reward_var = 0.9 * reward_var + 0.1 * advantage ** 2
+            advantage = advantage / (reward_var ** 0.5 + 1e-6)
             baseline = 0.9 * baseline + 0.1 * reward
 
             policy_loss = -torch.stack(log_probs).sum() * advantage
@@ -815,7 +831,7 @@ class EpisodicMemorySystem(nn.Module):
         return proto
 
     def sleep_crystallize(self, proto_sequences: List[Tuple[torch.Tensor, List[float]]],
-                           layer_idx: int, rank: int = 4, lr: float = 0.1) -> bool:
+                           layer_idx: int, rank: int = 4, lr: float = 1.0) -> bool:
         """Phase 2: pool the pre-MLP hidden states from proto-sequences and
         fit a rank-constrained correction delta_W = U @ diag(lambda) @ U^T,
         where U is the PCA basis of the pooled hidden states (top-`rank` left
@@ -844,7 +860,17 @@ class EpisodicMemorySystem(nn.Module):
         def hook(module, inp, out):
             h = inp[0].detach()[0]
             with torch.no_grad():
-                base_out = module.base_layer(inp[0]).detach()[0]
+                # base_out must include the crystallized pathway, otherwise the
+                # fit target is (episodic + already-crystallized) and every
+                # sleep cycle re-crystallizes what the base already absorbed.
+                # That double-counting is what forced crystallize_lr down to
+                # 0.1, which in turn made consolidation a no-op (held-out ppl
+                # moving by <0.01). With it excluded, lambda is the true
+                # least-squares fit, and lr=1.0 is both safe and idempotent.
+                calc_dtype = module.crystallized_delta.dtype
+                base_out = (module.base_layer(inp[0])
+                            + (inp[0].to(calc_dtype) @ module.crystallized_delta).to(inp[0].dtype)
+                            ).detach()[0]
             full_out = out.detach()[0]
             captured.append((h, full_out - base_out))
 
@@ -922,7 +948,7 @@ class EpisodicMemorySystem(nn.Module):
 
     def sleep(self, prompts: List[str], tokenizer, num_samples: int = 20, max_tokens: int = 30,
               ppl_threshold: float = 40.0, temp_min: float = 1.1, temp_max: float = 1.6,
-              rank: int = 4, crystallize_lr: float = 0.1,
+              rank: int = 4, crystallize_lr: float = 1.0,
               prune_gamma: float = 0.5, prune_threshold: float = 1e-3):
         """Runs the full explore -> crystallize -> prune consolidation cycle."""
         print("[SLEEP] Phase 1: Exploration...")

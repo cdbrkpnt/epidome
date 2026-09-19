@@ -340,14 +340,16 @@ def run():
     journal.close()
 
     # Phenomenological experiment: System A (ours) vs. System B (naive RAG
-    # baseline). num_samples kept small (5) for demo runtime -- raise it if
-    # you have the time/compute budget, see experiment.py's docstring.
+    # baseline). 12 paired samples is the floor for the Wilcoxon signed-rank
+    # test to be able to reach p<0.05 at all (n=5 gives a minimum two-sided
+    # p of 0.0625, so it can never be significant no matter how lopsided the
+    # data); raise it further if you have the compute, see experiment.py.
     print("\n" + "="*60)
     print("PHENOMENOLOGICAL EXPERIMENT: weight-space blend vs. RAG baseline")
     print("="*60)
     exp_result = run_experiment(
         system, tokenizer, episode_texts={"legal": legal_text, "myth": myth_text},
-        prompt_ids=prompt_ids, alphas_blend=blend_legal_myth, num_samples=5, max_new_tokens=60,
+        prompt_ids=prompt_ids, alphas_blend=blend_legal_myth, num_samples=12, max_new_tokens=60,
         csv_path=os.path.join(BASE_DIR, "phenomenological_experiment.csv"),
     )
     print(f"  Wrote {len(exp_result['rows'])} rows to {exp_result['csv_path']} "
