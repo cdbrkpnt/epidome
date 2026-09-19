@@ -161,15 +161,26 @@ class Playground:
             temperature=float(temperature), episode_names=self.episode_names,
             resonance_baseline=self.resonance_baseline,
         )
-        report = (
-            f"{text}\n\n"
-            f"--- blend report ---\n"
-            f"coherence (lower is more fluent): {metrics['avg_perplexity']:.3f}\n"
-            f"dominant voice: {metrics['dominant_episode']}\n"
-            f"blend intensity (how evenly voices are competing): {metrics['resonance_entropy']:.3f}\n"
-            f"true fusion detected: {metrics['is_saddle']}"
-        )
-        return report
+        lines = [text, "", "--- blend report ---",
+                 f"coherence (lower is more fluent): {metrics['avg_perplexity']:.3f}"]
+        if metrics["voices_above_baseline"] == 0:
+            # Every voice is sitting at or below its neutral-prose baseline, so
+            # none of them is engaging this prompt. Reporting "blend intensity"
+            # here is actively misleading: it reads as its saturated maximum
+            # precisely BECAUSE the voices are uniformly uninvolved, which then
+            # sits next to "true fusion: False" looking like a contradiction.
+            lines += ["no voice is engaging this prompt -- the output is close to the "
+                      "base model.", "try a prompt closer to one of your trained voices, "
+                      "or raise that voice's weight."]
+        else:
+            pct = 100.0 * metrics["resonance_entropy"] / metrics["resonance_entropy_max"]
+            lines += [
+                f"dominant voice: {metrics['dominant_episode']}",
+                f"blend intensity (how evenly voices compete): {pct:.0f}% of maximum",
+                f"runner-up strength (vs. dominant): {100.0 * metrics['runner_up_ratio']:.0f}%",
+                f"true fusion detected: {'yes' if metrics['is_saddle'] else 'no'}",
+            ]
+        return "\n".join(lines)
 
     def default_alphas_json(self) -> str:
         import json

@@ -29,6 +29,7 @@ import sqlite3
 import time
 from typing import Dict, List, Optional
 
+import math
 import torch
 
 SCHEMA = """
@@ -302,9 +303,18 @@ def compute_generation_metrics(system, tokenizer, generated: torch.Tensor, promp
         is_saddle = bool(sorted_vals.numel() > 1 and sorted_vals[0] > 0.3 and sorted_vals[1] > 0.3)
     dominant_episode = episode_names[int(torch.argmax(per_episode).item())]
 
+    # Context the raw entropy number cannot carry on its own: its own ceiling,
+    # and whether ANY voice is actually engaging this prompt. Without these a
+    # report can show entropy pinned at its maximum right next to
+    # is_saddle=False and look self-contradictory, when the real situation is
+    # "every voice is equally uninvolved" -- see playground's blend report.
+    sorted_cal, _ = torch.sort(calibrated, descending=True)
     return {
         "avg_perplexity": avg_perplexity,
         "resonance_entropy": resonance_entropy,
+        "resonance_entropy_max": math.log(max(len(episode_names), 2)),
+        "voices_above_baseline": int((calibrated > 0).sum().item()),
+        "runner_up_ratio": float(sorted_cal[1] / sorted_cal[0]) if sorted_cal[0] > 1e-9 else 0.0,
         "is_saddle": is_saddle,
         "dominant_episode": dominant_episode,
     }
