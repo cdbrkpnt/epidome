@@ -53,15 +53,20 @@ class AutoEpisodeInjector:
     injection log."""
 
     def __init__(self, system, tokenizer, device: str = "cuda",
-                 novelty_threshold: float = 0.05, refine_threshold: float = 0.15,
+                 novelty_threshold: float = 0.25, refine_threshold: float = 0.5,
+                 min_self_resonance: float = 1e-3,
                  min_tokens: int = 8, encode_num_epochs: int = 60, encode_lr: float = 1e-3,
                  refine_num_epochs: int = 15, refine_lr: float = 5e-4,
                  neutral_reference_text: str = "The nature of things, considered in general terms."):
         self.system = system
         self.tokenizer = tokenizer
         self.device = device
+        # Both thresholds are FRACTIONS of an episode's own self-resonance, not
+        # raw resonance magnitudes -- see _ensure_self_scores for why absolute
+        # numbers silently stop working when the base model changes.
         self.novelty_threshold = novelty_threshold
         self.refine_threshold = refine_threshold
+        self.min_self_resonance = min_self_resonance
         self.min_tokens = min_tokens
         self.encode_num_epochs = encode_num_epochs
         self.encode_lr = encode_lr
@@ -83,6 +88,7 @@ class AutoEpisodeInjector:
         self.episode_idx: Dict[str, int] = {}
         self.episode_texts: Dict[str, str] = {}
         self._baseline: Optional[torch.Tensor] = None
+        self._self_scores: Optional[torch.Tensor] = None
         self.log: List[Dict] = []
 
     def seed(self, name: str, text: str):
@@ -126,6 +132,28 @@ class AutoEpisodeInjector:
         first call, or after the episode set has changed."""
         if self._baseline is None and self.episode_names:
             self._baseline = self.system.compute_resonance_baseline(self.neutral_reference_ids)
+            self._self_scores = None
+
+    def _ensure_self_scores(self):
+        """Each episode's calibrated resonance against ITS OWN training text:
+        the ceiling of what a perfect match to that episode can score.
+
+        Scores are compared against this rather than against fixed numbers
+        because calibrated resonance has no absolute scale -- it depends on
+        the base model, the episode count and how long each episode trained.
+        On gpt2-large a near-duplicate of the legal episode scored 0.17 and
+        was correctly refined; the identical comparison on gpt2 (what a free
+        CPU deployment runs) scored 0.0095, fell under a fixed 0.15
+        threshold, and created a redundant voice instead. Absolute thresholds
+        silently turn this class into 'always create, never refine' on any
+        model smaller than the one they were tuned on."""
+        if getattr(self, "_self_scores", None) is not None:
+            return
+        scores = []
+        for i, name in enumerate(self.episode_names):
+            ids = torch.tensor(self.tokenizer.encode(self.episode_texts[name]), dtype=torch.long)
+            scores.append(float((self._resonance_against_all(ids) - self._baseline)[i].item()))
+        self._self_scores = torch.tensor(scores)
 
     def observe(self, context_text: str) -> Dict:
         """Processes one incoming piece of context: decides new-episode vs.
@@ -146,19 +174,44 @@ class AutoEpisodeInjector:
             return entry
 
         self._ensure_baseline()
+        self._ensure_self_scores()
         raw_resonance = self._resonance_against_all(context_ids)
         calibrated = raw_resonance - self._baseline
         best_idx = int(torch.argmax(calibrated).item())
-        best_score = float(calibrated[best_idx].item())
         best_name = self.episode_names[best_idx]
+        # Fraction of the best-matching episode's OWN self-resonance that this
+        # text reaches: 1.0 means "resonates as strongly as that episode's own
+        # training text", 0 means "no more than neutral prose". Scale-free, so
+        # the same thresholds hold from gpt2 up to gpt2-large.
+        ceiling = float(self._self_scores[best_idx].item())
+        best_score = float(calibrated[best_idx].item())
 
-        if best_score > self.refine_threshold:
-            entry = self._refine_episode(best_name, context_text, context_ids, best_score)
-        elif best_score < self.novelty_threshold:
-            entry = self._create_episode(context_text, context_ids, best_match=best_name, best_score=best_score)
+        # A non-positive ceiling means the episode's own training text does not
+        # resonate with its own key any more than neutral prose does -- the
+        # signal this class routes on carries no information, so every verdict
+        # would be noise. Measured on gpt2 (124M): ceiling came out at -0.0007
+        # and a near-duplicate, an unrelated myth and a recipe all scored
+        # within 0.002 of each other, with the sign flipping between runs. The
+        # same comparison on gpt2-large separates by ~12x. Refusing to act is
+        # the only honest option: silently creating or refining on noise
+        # corrupts the voice set in a way the user cannot see.
+        if ceiling <= self.min_self_resonance:
+            entry = {"action": "skipped",
+                     "reason": "resonance signal too weak to classify on this base model "
+                               f"(self-resonance {ceiling:+.4f} <= {self.min_self_resonance})",
+                     "best_match": best_name, "text": context_text[:80], "timestamp": time.time()}
+            self.log.append(entry)
+            return entry
+
+        match = best_score / ceiling
+
+        if match > self.refine_threshold:
+            entry = self._refine_episode(best_name, context_text, context_ids, match)
+        elif match < self.novelty_threshold:
+            entry = self._create_episode(context_text, context_ids, best_match=best_name, best_score=match)
         else:
             entry = {"action": "skipped", "reason": "ambiguous (between novel and a refinement match)",
-                      "best_match": best_name, "score": round(best_score, 4),
+                      "best_match": best_name, "score": round(match, 4),
                       "text": context_text[:80], "timestamp": time.time()}
         self.log.append(entry)
         return entry
@@ -191,6 +244,7 @@ class AutoEpisodeInjector:
         self.system.train_episode(new_ids, idx, num_epochs=self.refine_num_epochs,
                                    lr=self.refine_lr, device=self.device)
         self.episode_texts[name] = self.episode_texts.get(name, "") + " " + new_text
+        self._self_scores = None  # stale: this episode's weights and text both changed
         return {
             "action": "refined", "episode": name, "flat_idx": idx, "resonance_score": round(score, 4),
             "text": new_text[:80], "timestamp": time.time(),
