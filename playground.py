@@ -42,6 +42,12 @@ DEFAULT_EPISODE_LABELS = {
     "myth": "Ancient Myth",
     "drama": "Crime Drama",
     "gita": "Epic Verse",
+    "recipe": "Kitchen Notes",
+    "science": "Research Paper",
+    "sports": "Live Commentary",
+    "finance": "Earnings Call",
+    "noir": "Hardboiled Detective",
+    "manual": "Service Manual",
 }
 
 DEFAULT_EPISODES = {
@@ -77,6 +83,48 @@ DEFAULT_EPISODES = {
         "My skin to parching; hardly may I stand; The life within me seems to swim and faint; "
         "Nothing do I foresee save woe and wail! It is not good, O Keshav! nought of good "
         "Can spring from mutual slaughter!"
+    ),
+    # Six further registers, each deliberately far from the others in
+    # vocabulary, sentence shape and stance. Voices that overlap (two flavours
+    # of legal prose) blend into mush and make "which voice is dominant"
+    # meaningless, so distance between them is the point.
+    "recipe": (
+        "Whisk three eggs with a pinch of salt, then fold in the flour a spoonful at a time "
+        "until the batter runs smooth off the back of a spoon. Rest it covered for twenty "
+        "minutes while you heat the pan. It is ready when a drop of water skitters across "
+        "the surface rather than sitting still. Work quickly from here; the first one is "
+        "always for the cook."
+    ),
+    "science": (
+        "We report a statistically significant reduction in mean latency across all treatment "
+        "conditions (p < 0.01, n = 240). Participants were randomly assigned to one of three "
+        "groups and were blind to condition. Effect sizes are reported as Cohen's d with "
+        "bootstrapped confidence intervals. These results should be interpreted with caution "
+        "given the homogeneity of the sample."
+    ),
+    "sports": (
+        "He takes it past the first defender, cuts inside on his left, and the whole stand is "
+        "on its feet. Two minutes of stoppage time and they are still throwing bodies forward. "
+        "The keeper is up for the corner, which tells you everything about where this game is. "
+        "It comes off a shin, it falls to him six yards out, and he cannot miss. He misses."
+    ),
+    "finance": (
+        "Revenue for the quarter rose 14% year over year to $2.3 billion, driven primarily by "
+        "expansion in the enterprise segment. Operating margin contracted 200 basis points on "
+        "elevated input costs and continued investment in go-to-market. Management reiterated "
+        "full-year guidance and expects margin recovery in the second half."
+    ),
+    "noir": (
+        "The dame walked into my office like trouble looking for an address. I had two dollars, "
+        "a bottle of rye and a filing cabinet full of other people's misery. She said her husband "
+        "was missing. They always say that first. The ones who mean it say it slower, and they "
+        "do not check their lipstick in the window on the way out."
+    ),
+    "manual": (
+        "Before operating the unit, ensure the power supply is disconnected and the capacitor has "
+        "fully discharged. Remove the four retaining screws from the rear housing using a T15 "
+        "driver. Do not apply lubricant to the bearing assembly; it is sealed and pre-packed. "
+        "Refer all servicing to qualified personnel. Retain these instructions."
     ),
 }
 

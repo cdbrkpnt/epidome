@@ -27,44 +27,12 @@ from transformers import GPT2LMHeadModel, GPT2Tokenizer
 from auto_inject import AutoEpisodeInjector
 from episodic_memory import EpisodicMemorySystem
 from journal import compute_generation_metrics
+from playground import DEFAULT_EPISODES
 
-# Ten deliberately distinct registers. Overlapping ones (two flavours of legal)
-# would make "did the right voice dominate" meaningless, so each is a different
-# genre, vocabulary and sentence shape.
-VOICES = {
-    "legal": ("The defendant hereby moves this Court for an order dismissing the complaint for "
-              "failure to state a claim upon which relief can be granted. In support thereof, "
-              "defendant states as follows: the complaint fails to allege facts sufficient to "
-              "constitute negligence per se under the applicable statutory framework."),
-    "myth": ("And lo, the jackal-headed god did stand before the scales of eternal judgment. Upon "
-             "the left pan was placed the heart of the deceased, heavy with the sins of the earthly "
-             "realm. Upon the right pan was placed the feather of Ma'at, lighter than the breath of "
-             "the divine."),
-    "drama": ("She lit the cigarette with hands that would not stop shaking. Outside, the rain came "
-              "down on the parking lot like it had a grudge. He said he would be here by nine. It "
-              "was quarter past eleven and the coffee had gone cold twice."),
-    "gita": ("Thou grievest where no grief should be. The wise in heart mourn neither for the living "
-             "nor the dead. Never the spirit was born; the spirit shall cease to be never. Death hath "
-             "not touched it at all, dead though the house of it seems."),
-    "recipe": ("Whisk three eggs with a pinch of salt, then fold in the flour a spoonful at a time "
-               "until the batter runs smooth off the back of a spoon. Rest it covered for twenty "
-               "minutes. Heat the pan until a drop of water skitters across the surface."),
-    "science": ("We report a statistically significant reduction in mean latency across all treatment "
-                "conditions (p < 0.01, n = 240). Participants were randomly assigned to one of three "
-                "groups. Effect sizes are reported as Cohen's d with bootstrapped confidence intervals."),
-    "sports": ("He takes it past the first defender, cuts inside on his left, and the whole stand is "
-               "on its feet. Two minutes of stoppage time and they are still throwing bodies forward. "
-               "The keeper is up for the corner. This is absolute chaos."),
-    "finance": ("Revenue for the quarter rose 14% year over year to $2.3 billion, driven primarily by "
-                "expansion in the enterprise segment. Operating margin contracted 200 basis points on "
-                "elevated input costs. Management reiterated full-year guidance."),
-    "noir": ("The dame walked into my office like trouble looking for an address. I had two dollars, "
-             "a bottle of rye and a filing cabinet full of other people's misery. She said her husband "
-             "was missing. They always say that first."),
-    "manual": ("Before operating the unit, ensure the power supply is disconnected. Remove the four "
-               "retaining screws from the rear housing using a T15 driver. Do not apply lubricant to "
-               "the bearing assembly. Refer all servicing to qualified personnel."),
-}
+# One canonical voice set, owned by playground.py, so the app and this test
+# cannot drift apart -- a stress test exercising different text from the one
+# users actually load is testing something nobody ships.
+VOICES = DEFAULT_EPISODES
 
 PROMPTS = [
     "The judgment of the heart",
