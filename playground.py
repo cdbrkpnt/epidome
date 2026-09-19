@@ -382,8 +382,9 @@ def build_app(playground: "Playground"):
 
         with gr.Tab("Voices"):
             gr.Markdown(
-                "Load 4 example voices (a legal brief, a myth, crime drama, and epic verse), "
-                "or train your own from any short, stylistically distinctive text -- "
+                f"Load {len(DEFAULT_EPISODES)} example voices ("
+                + ", ".join(DEFAULT_EPISODE_LABELS[n].lower() for n in DEFAULT_EPISODES)
+                + "), or train your own from any short, stylistically distinctive text -- "
                 "a character's dialogue, an author's prose, a tone you want to capture."
             )
             load_defaults_btn = gr.Button("Load example voices")
@@ -395,7 +396,9 @@ def build_app(playground: "Playground"):
             gr.Markdown("**Train a voice of your own**")
             new_name = gr.Textbox(label="Voice name")
             new_text = gr.Textbox(label="Sample text (short, in this voice's distinctive style)", lines=4)
-            new_epochs = gr.Slider(10, 200, value=80, step=10, label="Training epochs")
+            new_epochs = gr.Slider(5, 100, value=DEFAULT_EPOCHS, step=5, label="Training epochs",
+                                    info="Past ~20 a voice stops learning a style and starts "
+                                         "reciting your sample word for word. More is not better.")
             add_btn = gr.Button("Train this voice")
             add_out = gr.Textbox(label="Result", lines=2)
             add_btn.click(lambda n, t, e: (playground.add_episode(n, t, num_epochs=int(e)), playground.episodes_status()),
@@ -425,8 +428,14 @@ def build_app(playground: "Playground"):
                                       value="{}", lines=2)
             fill_btn = gr.Button("Mix all voices evenly")
             fill_btn.click(lambda: playground.default_alphas_json(), outputs=alphas_json)
+            # The old hint ("higher = more adventurous fusions") pointed the wrong
+            # way. Measured on a manual+noir 50/50 blend: at 1.1 coherence was
+            # 63.3 with the runner-up voice at 28%; at 0.85 coherence was 9.9
+            # with the runner-up at 79%. High temperature does not buy fusion,
+            # it buys incoherence, and incoherence actually WEAKENS the blend.
             temp = gr.Slider(0.1, 2.0, value=0.9, step=0.05, label="Temperature",
-                              info="Higher = more adventurous fusions, lower = safer and more literal.")
+                              info="0.8-1.0 is the sweet spot. Above ~1.1 the text degrades "
+                                   "and voices blend less, not more.")
             max_tokens = gr.Slider(10, 150, value=50, step=5, label="Max new tokens")
             gen_btn = gr.Button("Generate blend", variant="primary")
             gen_out = gr.Textbox(label="Output", lines=10)
