@@ -1,31 +1,32 @@
 """
-Voice Fusion Studio -- a creative-writing front end for the Episodic
-Memory Hallucinator engine (episodic_memory.py).
+Voice Fusion Studio -- a creative-writing tool built on the episodic memory
+engine in episodic_memory.py.
 
-Train a handful of short text samples into distinct "voices," then blend
-them at any mix ratio to generate hybrid prose no single voice could have
-produced on its own -- a legal brief fused with a myth, a drift from
-courtroom drama into epic verse, or an auto-mix that hunts for a
-coherent fusion on its own. This is a creative instrument, not a
-retrieval or knowledge-lookup tool: the hallucination *is* the product.
+Train short text samples into distinct "voices", then blend them at any mix
+ratio to generate prose no single voice would have produced on its own: a
+legal brief fused with a myth, a service manual with a menace to it. This is
+an instrument for writing, not a retrieval or knowledge-lookup tool -- the
+hallucination is the product.
 
-A Gradio app -- run it in Colab (or locally with a GPU) and it launches a
-public, shareable web URL where you can interactively train voices, blend
-and generate, run the auto-mix controller, and permanently merge a
-recurring blend into the base model.
+A Gradio app. Run it anywhere with a GPU and it serves a shareable web URL
+where you train voices, blend them and generate.
 
-Usage (Colab):
-    !python playground.py
+    python playground.py
     # or, from a notebook cell:
     from playground import launch
-    launch()
+    launch(model_name="gpt2-large", preload_defaults=True)
 
-Internally this still talks to episodic_memory.py in terms of "episodes"
-(the engine's own vocabulary) -- only the user-facing labels and copy
-below are reframed around "voices." This intentionally keeps its own copy
-of the default episode texts (matching demo.py) rather than importing
-them from demo.py, since demo.py defines them as locals inside run()
-rather than module-level exports.
+This module owns the canonical example voices (DEFAULT_EPISODES); the tests
+import them from here rather than keeping their own copies.
+
+Two tabs were removed after measuring what they actually did for a writer.
+"Auto-Mix" ran the saddle controller, which settles at near-uniform alphas --
+precisely the mix that produces the flattest output -- after minutes of
+training. "Merge Permanently" ran sleep consolidation, which moved held-out
+perplexity by 0.008. Both are still in episodic_memory.py and exercised by
+the test suite; neither earned a place in front of a user.
+
+Internally the engine still says "episodes" where the UI says "voices".
 """
 import torch
 
@@ -315,58 +316,6 @@ class Playground:
         self.resonance_baseline = None
         return f"Loaded voice(s) from '{path}': {self.episode_names}"
 
-    def train_and_run_controller(self, num_rollouts: int, rollout_len: int, max_new_tokens: int) -> str:
-        import json
-        if len(self.episode_names) < 2:
-            return "Need at least 2 voices for auto-mix."
-        prompt_ids = torch.tensor(self.tokenizer.encode("The judgment of the heart"), dtype=torch.long)
-        self.system.attach_controller(hidden_dim=64)
-        self.system.train_controller(prompt_ids, num_rollouts=int(num_rollouts), rollout_len=int(rollout_len),
-                                      lr=1e-4, entropy_weight=0.5, temp_weight=0.3, saddle_weight=0.2,
-                                      device=self.device)
-        gen, history = self.system.generate_with_controller(prompt_ids, max_new_tokens=int(max_new_tokens),
-                                                              deterministic=True)
-        self.controller_history = history
-        text = self.tokenizer.decode(gen.cpu().tolist(), skip_special_tokens=True)
-        return (
-            f"{text}\n\n--- final voice mix ---\n{json.dumps(dict(zip(self.episode_names, history['alphas'][-1])), indent=2)}\n"
-            f"final temperature: {history['temperature'][-1]}"
-        )
-
-    def meta_commentary(self) -> str:
-        if self.controller_history is None:
-            return "Run auto-mix first (Auto-Mix tab)."
-        from meta import MetaCognitionLayer
-        if self.meta is None or self.meta.num_episodes != len(self.episode_names):
-            self.meta = MetaCognitionLayer(num_episodes=len(self.episode_names), d_model=128, seq_len=8)
-            self.meta.train_on_synthetic(num_episodes_check=len(self.episode_names), num_samples=2000,
-                                          num_epochs=20, device=self.device, seed=0)
-        h = self.controller_history
-        feature_history = torch.tensor(
-            [a + r + [t] for a, r, t in zip(h["alphas"], h["resonance"], h["temperature"])],
-            dtype=torch.float32,
-        )
-        return self.meta.comment(feature_history, self.episode_names, temperature_now=h["temperature"][-1])
-
-    def run_sleep(self, num_samples: int, ppl_threshold: float, crystallize_lr: float) -> str:
-        if len(self.episode_names) < 2:
-            return "Need at least 2 voices."
-        prompts = ["The judgment of the heart", "In the court of eternal night"]
-        held_out_ids = torch.tensor(self.tokenizer.encode(
-            "The court finds that the defendant's motion for summary judgment is denied."
-        ), dtype=torch.long)
-
-        # system.base_perplexity restores use_episodes afterwards; the local
-        # copy this replaced left every voice permanently gated off, so the
-        # next generation in the session silently came out as plain GPT-2.
-        pre = self.system.base_perplexity(held_out_ids)
-        self.system.sleep(prompts, self.tokenizer, num_samples=int(num_samples), max_tokens=25,
-                           ppl_threshold=float(ppl_threshold), rank=4,
-                           crystallize_lr=float(crystallize_lr), validation_ids=held_out_ids)
-        post = self.system.base_perplexity(held_out_ids)
-        return f"Held-out perplexity: pre-sleep={pre:.3f} -> post-sleep={post:.3f} ({'improved' if post < pre else 'no improvement'})"
-
-
 def build_app(playground: "Playground"):
     import gradio as gr
 
@@ -440,36 +389,6 @@ def build_app(playground: "Playground"):
             gen_btn = gr.Button("Generate blend", variant="primary")
             gen_out = gr.Textbox(label="Output", lines=10)
             gen_btn.click(playground.generate, inputs=[prompt, alphas_json, temp, max_tokens], outputs=gen_out)
-
-        with gr.Tab("Auto-Mix"):
-            gr.Markdown(
-                "Instead of picking mix weights by hand, let the model search for a "
-                "coherent multi-voice fusion on its own -- it learns to keep more than "
-                "one voice engaged at once while staying readable."
-            )
-            rollouts = gr.Slider(20, 300, value=100, step=10, label="Training rollouts")
-            rollout_len = gr.Slider(4, 20, value=10, step=1, label="Rollout length")
-            ctrl_max_tokens = gr.Slider(10, 80, value=40, step=5, label="Max new tokens (final generation)")
-            ctrl_btn = gr.Button("Auto-mix & generate", variant="primary")
-            ctrl_out = gr.Textbox(label="Output", lines=10)
-            ctrl_btn.click(playground.train_and_run_controller,
-                            inputs=[rollouts, rollout_len, ctrl_max_tokens], outputs=ctrl_out)
-            meta_btn = gr.Button("Narrate what it just did")
-            meta_out = gr.Textbox(label="Commentary", lines=3)
-            meta_btn.click(playground.meta_commentary, outputs=meta_out)
-
-        with gr.Tab("Merge Permanently"):
-            gr.Markdown(
-                "Fold a recurring multi-voice blend permanently into the base model, so "
-                "it stops needing an explicit mix next time. Reports fluency on a "
-                "held-out sample before and after."
-            )
-            sleep_samples = gr.Slider(10, 100, value=30, step=5, label="Exploration samples")
-            sleep_threshold = gr.Slider(10, 150, value=80, step=5, label="Coherence threshold")
-            sleep_lr = gr.Slider(0.05, 1.0, value=0.35, step=0.05, label="Merge strength")
-            sleep_btn = gr.Button("Absorb blended voices", variant="primary")
-            sleep_out = gr.Textbox(label="Result", lines=3)
-            sleep_btn.click(playground.run_sleep, inputs=[sleep_samples, sleep_threshold, sleep_lr], outputs=sleep_out)
 
     return app
 
