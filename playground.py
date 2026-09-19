@@ -35,6 +35,23 @@ MODEL_NAME = "gpt2"  # keep small by default for fast interactive startup;
                       # "meta-llama/Llama-2-7b-hf") if you have a GPU with
                       # >=16GB VRAM -- loaded in float16 via load_base_model().
 
+# Training epochs per voice. Measured, not guessed -- see epoch_sweep.py, run on
+# gpt2-large against the 'manual' voice:
+#
+#     epochs |  loss | generated 5-grams copied verbatim from the training text
+#          5 | 3.442 |   0.0%
+#         10 | 2.924 |   0.0%
+#         20 | 1.163 |   0.0%
+#         40 | 0.241 |  60.0%
+#         60 | 0.138 |  98.2%      <- the previous default
+#         80 | 0.101 |  84.8%
+#
+# Past ~20 epochs a voice stops carrying a register and starts reciting its
+# training passage word for word. That is invisible in the loss, which keeps
+# falling and looks like success; the app reported perplexity 1.01 on output
+# that was pure recitation. 20 keeps the register with nothing copied.
+DEFAULT_EPOCHS = 20
+
 # Display names shown in the UI for the built-in example voices -- the
 # dict keys below stay as the engine's internal episode names.
 DEFAULT_EPISODE_LABELS = {
@@ -154,11 +171,13 @@ class Playground:
 
         self.episode_names = []
         self.episode_idx = {}
+        self.episode_texts = {}  # name -> training text, for the regurgitation check
         self.resonance_baseline = None
         self.controller_history = None
         self.meta = None
 
-    def add_episode(self, name: str, text: str, num_epochs: int = 80, lr: float = 1e-3) -> str:
+    def add_episode(self, name: str, text: str, num_epochs: int = DEFAULT_EPOCHS,
+                    lr: float = 1e-3) -> str:
         if not name or not text.strip():
             return "Provide both a name and training text."
         if name in self.episode_idx:
@@ -170,10 +189,11 @@ class Playground:
         self.system.train_episode(tokens, idx, num_epochs=num_epochs, lr=lr, device=self.device)
         self.episode_names.append(name)
         self.episode_idx[name] = idx
+        self.episode_texts[name] = text
         self.resonance_baseline = None  # stale, recompute lazily next time it's needed
         return f"Trained voice '{name}'. Voices loaded so far: {self.episode_names}"
 
-    def load_defaults(self, num_epochs: int = 80, lr: float = 1e-3) -> str:
+    def load_defaults(self, num_epochs: int = DEFAULT_EPOCHS, lr: float = 1e-3) -> str:
         msgs = []
         for name, text in DEFAULT_EPISODES.items():
             if name in self.episode_idx:
@@ -228,7 +248,33 @@ class Playground:
                 f"runner-up strength (vs. dominant): {100.0 * metrics['runner_up_ratio']:.0f}%",
                 f"true fusion detected: {'yes' if metrics['is_saddle'] else 'no'}",
             ]
+            # Overtrained voices recite their training passage instead of
+            # writing in its register, and the coherence number REWARDS that
+            # (recitation scores perplexity ~1.0, which reads as flawless).
+            # Say it outright rather than letting a copied passage look like
+            # the best output the system can produce.
+            copied = self._copied_fraction(out, len(prompt_ids), metrics["dominant_episode"])
+            if copied is not None and copied > 0.2:
+                lines.append(f"WARNING: {100 * copied:.0f}% of this output is copied verbatim "
+                             f"from the '{metrics['dominant_episode']}' training text -- "
+                             f"that voice is overtrained. Retrain it with fewer epochs.")
         return "\n".join(lines)
+
+    def _copied_fraction(self, generated, prompt_len, voice_name, n=5):
+        """Share of the generated 5-grams that appear verbatim in `voice_name`'s
+        training text, or None when that text isn't known (a loaded voice).
+        5-grams: shorter ones match ordinary English, longer ones miss
+        recitation that drifts by a word."""
+        text = self.episode_texts.get(voice_name)
+        if not text:
+            return None
+        from eval import _ngrams
+        body = generated.cpu().tolist()[prompt_len:]
+        gen = _ngrams(body, n)
+        if not gen:
+            return None
+        source = _ngrams(self.tokenizer.encode(text), n)
+        return sum(1 for g in gen if g in source) / len(gen)
 
     def default_alphas_json(self) -> str:
         import json
@@ -263,6 +309,9 @@ class Playground:
             return f"Couldn't load '{path}': {e}"
         self.episode_names = list(names)
         self.episode_idx = {n: i for i, n in enumerate(names)}
+        # Loaded voices carry no training text, so the regurgitation check
+        # simply can't run for them -- better than checking against the wrong text.
+        self.episode_texts = {n: DEFAULT_EPISODES[n] for n in names if n in DEFAULT_EPISODES}
         self.resonance_baseline = None
         return f"Loaded voice(s) from '{path}': {self.episode_names}"
 
@@ -417,7 +466,7 @@ def build_app(playground: "Playground"):
 
 
 def launch(model_name: str = MODEL_NAME, share: bool = True, load_in_4bit: bool = False,
-           preload_defaults: bool = False, preload_epochs: int = 80):
+           preload_defaults: bool = False, preload_epochs: int = DEFAULT_EPOCHS):
     """Builds and serves the app. Blocks until the server stops.
 
     `preload_defaults` trains the four example voices BEFORE serving, so the

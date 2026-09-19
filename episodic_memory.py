@@ -436,8 +436,16 @@ class EpisodicMemorySystem(nn.Module):
         return episode_idx
 
     def train_episode(self, episode_tokens: torch.Tensor, episode_idx: int,
-                      num_epochs: int = 80, lr: float = 1e-3, device: str = "cuda"):
-        """Fine-tunes LoRA weights for a specific episode."""
+                      num_epochs: int = 80, lr: float = 1e-3, device: str = "cuda") -> List[float]:
+        """Fine-tunes LoRA weights for a specific episode. Returns the per-epoch
+        loss history.
+
+        Note that a low final loss here is NOT the goal and is actively a
+        warning sign: these episodes are single short passages, so driving loss
+        toward zero memorises the passage rather than learning its register.
+        At 60 epochs the shipped 'manual' voice reproduced its training text
+        verbatim. Use epoch_sweep.py to pick a count by measuring how much of a
+        generation is copied, not by watching this number fall."""
         episode_tokens = episode_tokens.to(device)
 
         # Collect trainable LoRA params for this episode only
@@ -461,6 +469,7 @@ class EpisodicMemorySystem(nn.Module):
             layer.set_alphas(alphas)
 
         self.train()
+        history = []
         for epoch in range(num_epochs):
             optimizer.zero_grad()
             input_ids = episode_tokens[:-1]
@@ -471,9 +480,11 @@ class EpisodicMemorySystem(nn.Module):
             loss = F.cross_entropy(logits, targets)
             loss.backward()
             optimizer.step()
+            history.append(float(loss.item()))
             if (epoch + 1) % 10 == 0:
                 print(f"  Ep {epoch+1}/{num_epochs} | Loss: {loss.item():.4f}")
         self.eval()
+        return history
 
     @torch.no_grad()
     def generate(self, input_ids: torch.Tensor, max_new_tokens: int = 50,

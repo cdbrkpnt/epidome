@@ -296,11 +296,19 @@ def compute_generation_metrics(system, tokenizer, generated: torch.Tensor, promp
     probs = torch.softmax(calibrated / entropy_temperature, dim=-1)
     resonance_entropy = float(-(probs * (probs + 1e-9).log()).sum())
 
+    # A fusion needs at least two voices actually switched on. Resonance alone
+    # cannot tell you that: it is measured from hidden states and is blind to
+    # the alphas, so a pure {"manual": 1.0} generation was being reported as
+    # "true fusion detected: yes" purely because two keys happened to sit close
+    # together. Whatever the resonance says, one voice at full weight is not a
+    # blend.
+    blended = sum(1 for a in alphas if a > 0.05) >= 2
     if resonance_baseline is not None:
-        is_saddle = is_saddle_from_resonance(calibrated, saddle_ratio)
+        is_saddle = blended and is_saddle_from_resonance(calibrated, saddle_ratio)
     else:
         sorted_vals, _ = torch.sort(per_episode, descending=True)
-        is_saddle = bool(sorted_vals.numel() > 1 and sorted_vals[0] > 0.3 and sorted_vals[1] > 0.3)
+        is_saddle = blended and bool(sorted_vals.numel() > 1
+                                     and sorted_vals[0] > 0.3 and sorted_vals[1] > 0.3)
     dominant_episode = episode_names[int(torch.argmax(per_episode).item())]
 
     # Context the raw entropy number cannot carry on its own: its own ceiling,
