@@ -362,8 +362,19 @@ def build_app(playground: "Playground"):
     return app
 
 
-def launch(model_name: str = MODEL_NAME, share: bool = True, load_in_4bit: bool = False):
+def launch(model_name: str = MODEL_NAME, share: bool = True, load_in_4bit: bool = False,
+           preload_defaults: bool = False, preload_epochs: int = 80):
+    """Builds and serves the app. Blocks until the server stops.
+
+    `preload_defaults` trains the four example voices BEFORE serving, so the
+    blend sliders work the moment someone opens the link. Worth it for a
+    shared URL: without it the first visitor has to click "Load example
+    voices" and sit through 4 x preload_epochs of LoRA training on a model
+    they did not choose to wait for.
+    """
     playground = Playground(model_name=model_name, load_in_4bit=load_in_4bit)
+    if preload_defaults:
+        print(playground.load_defaults(num_epochs=preload_epochs), flush=True)
     app = build_app(playground)
     app.launch(share=share)
     return playground, app
