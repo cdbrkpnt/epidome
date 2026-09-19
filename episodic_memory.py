@@ -991,7 +991,7 @@ class EpisodicMemorySystem(nn.Module):
               rank: int = 4, crystallize_lr: float = 1.0,
               prune_gamma: float = 0.5, prune_threshold: float = 1e-3,
               validation_ids: Optional[torch.Tensor] = None,
-              scale_grid: Tuple[float, ...] = (1.0, 0.5, 0.25, 0.1)):
+              scale_grid: Tuple[float, ...] = (1.0, 0.5, 0.25, 0.1)) -> dict:
         """Runs the full explore -> crystallize -> prune consolidation cycle.
 
         If `validation_ids` is given, the crystallized correction is not
@@ -1002,14 +1002,19 @@ class EpisodicMemorySystem(nn.Module):
         has to be re-guessed per base model: on gpt2-large, rank 4 at 0.35
         improved held-out perplexity 8.303 -> 8.284 while rank 16 at 1.0
         made it worse (8.339). Consolidation that silently degrades the base
-        is the one outcome a sleep phase must never ship."""
+        is the one outcome a sleep phase must never ship.
+
+        Returns a summary: {"proto_sequences": int, "crystallized": bool,
+        "kept_scale": float or None, "scores": {scale: held-out ppl}}."""
         print("[SLEEP] Phase 1: Exploration...")
         proto = self.sleep_explore(prompts, tokenizer, num_samples=num_samples, max_tokens=max_tokens,
                                     ppl_threshold=ppl_threshold, temp_min=temp_min, temp_max=temp_max)
         print(f"  Found {len(proto)} coherent proto-sequences")
+        summary = {"proto_sequences": len(proto), "crystallized": False,
+                   "kept_scale": None, "scores": {}}
         if len(proto) < 3:
             print("  Not enough proto-sequences. Skipping crystallization.")
-            return
+            return summary
 
         print("[SLEEP] Phase 2: Crystallization...")
         before = {idx: self.episodic_layers[str(idx)].crystallized_delta.detach().clone()
@@ -1034,19 +1039,23 @@ class EpisodicMemorySystem(nn.Module):
                 scored[scale] = apply_scale(scale)
             best = min(scored, key=scored.get)
             apply_scale(best)
+            summary.update(crystallized=best > 0.0, kept_scale=best, scores=scored)
             print(f"  Validated: kept scale={best} (held-out ppl "
                   + ", ".join(f"{k:g}->{v:.3f}" for k, v in sorted(scored.items())) + ")")
             if best == 0.0:
                 print("  No scale improved held-out perplexity: crystallization reverted, "
                       "skipping pruning (nothing was absorbed into the base).")
                 print("[SLEEP] Complete.")
-                return
+                return summary
+        else:
+            summary["crystallized"] = True
 
         print("[SLEEP] Phase 3: Pruning...")
         for idx in self.layer_indices:
             self.sleep_prune(idx, rank=rank, gamma=prune_gamma, prune_threshold=prune_threshold)
             print(f"  Layer {idx}: episodic modes orthogonalized, shrunk by {prune_gamma}, pruned near-zero")
         print("[SLEEP] Complete.")
+        return summary
 
     # ------------------------------------------------------------------
     # Persistence: trained episodes live in a plain Python list

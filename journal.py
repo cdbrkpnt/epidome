@@ -230,6 +230,19 @@ class Journal:
 
 
 @torch.no_grad()
+def is_saddle_from_resonance(calibrated: torch.Tensor, saddle_ratio: float = 0.5) -> bool:
+    """Is this a saddle -- two episodes genuinely resonating at once?
+
+    Scale-free on purpose: it asks whether the runner-up resonates COMPARABLY
+    to the winner, not whether it clears some absolute number. Calibrated
+    resonance magnitudes depend on the base model and the episode set (~0.01
+    to 0.07 on gpt2-large), and the fixed 0.05 margin this replaced flipped
+    the whole journal between 7 saddles and 0 across otherwise identical runs.
+    """
+    vals, _ = torch.sort(calibrated, descending=True)
+    return bool(vals.numel() > 1 and vals[0] > 0 and vals[1] > saddle_ratio * vals[0])
+
+
 def compute_generation_metrics(system, tokenizer, generated: torch.Tensor, prompt_len: int,
                                 alphas: List[float], temperature: float,
                                 episode_names: List[str],
@@ -283,15 +296,7 @@ def compute_generation_metrics(system, tokenizer, generated: torch.Tensor, promp
     resonance_entropy = float(-(probs * (probs + 1e-9).log()).sum())
 
     if resonance_baseline is not None:
-        # Scale-free: a saddle is a runner-up episode that resonates
-        # COMPARABLY to the winner, not one that clears some absolute number.
-        # Calibrated resonance magnitudes depend on the base model and the
-        # episode set (~0.01-0.07 on gpt2-large), so a fixed margin of 0.05
-        # flipped the whole journal between 7 saddles and 0 across runs that
-        # were otherwise identical.
-        sorted_vals, _ = torch.sort(calibrated, descending=True)
-        is_saddle = bool(sorted_vals.numel() > 1 and sorted_vals[0] > 0
-                         and sorted_vals[1] > saddle_ratio * sorted_vals[0])
+        is_saddle = is_saddle_from_resonance(calibrated, saddle_ratio)
     else:
         sorted_vals, _ = torch.sort(per_episode, descending=True)
         is_saddle = bool(sorted_vals.numel() > 1 and sorted_vals[0] > 0.3 and sorted_vals[1] > 0.3)
