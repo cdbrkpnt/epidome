@@ -207,11 +207,6 @@ class Playground:
     def load_voices(self, path: str) -> str:
         if not path.strip():
             return "Give the file path to load from."
-        if self.episode_names:
-            return (
-                "Voices already loaded this session -- restart the app before "
-                "loading a saved set, so voice indices stay consistent across layers."
-            )
         try:
             names = self.system.load_episodes(path, map_location=self.device)
         except FileNotFoundError:

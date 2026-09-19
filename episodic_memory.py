@@ -1100,12 +1100,18 @@ class EpisodicMemorySystem(nn.Module):
         }, path)
 
     def load_episodes(self, path: str, map_location: str = "cpu") -> List[str]:
-        """Restores episodes saved by save_episodes() onto this (freshly
-        constructed, episode-free) system. Requires the same layer_indices
-        and hidden_dim as when saved -- raises rather than silently loading
-        mismatched weight shapes. Each saved episode may have fewer modes
-        than num_modes_per_episode if sleep_prune() ran before saving; mode
-        lists are rebuilt to the saved size rather than assumed fixed."""
+        """REPLACES this system's episodes with the ones saved by
+        save_episodes(). Requires the same layer_indices and hidden_dim as
+        when saved -- raises rather than silently loading mismatched weight
+        shapes. Each saved episode may have fewer modes than
+        num_modes_per_episode if sleep_prune() ran before saving; mode lists
+        are rebuilt to the saved size rather than assumed fixed.
+
+        Replace, not append: loading used to add the saved episodes on top of
+        whatever was already there, leaving layer.episodes at 2N entries while
+        episodes_metadata said N. Every subsequent call then died on
+        "Expected 20 alphas, got 10", and the app worked around it by refusing
+        to load at all once any voice was trained."""
         payload = torch.load(path, map_location=map_location)
         if list(payload["layer_indices"]) != list(self.layer_indices):
             raise ValueError(
@@ -1124,6 +1130,10 @@ class EpisodicMemorySystem(nn.Module):
         for idx in self.layer_indices:
             layer = self.episodic_layers[str(idx)]
             layer_data = payload["layers"][idx]
+            # Drop whatever this layer held before, so a load is a replace and
+            # stays idempotent however many times it runs.
+            layer.episodes = []
+            layer.alphas = torch.zeros(0, device=device)
             for ep_data in layer_data["episodes"]:
                 episode_idx = layer.add_episode()
                 modes, _ = layer.episodes[episode_idx]
